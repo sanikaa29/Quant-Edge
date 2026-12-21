@@ -49,3 +49,11 @@ Thumbs.db
 .local/
 
 .env
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# OS files
+desktop.ini
