@@ -1,122 +1,78 @@
 """
-ARIMA (AutoRegressive Integrated Moving Average) forecasting.
-Uses statsmodels ARIMA on Log-Transformed Close Prices as per user notebook.
+ARIMA forecast on log closing prices (statsmodels).
+
+The order (p, 1, q) is chosen by AIC on the training period. Parameters are
+estimated on the first 80% of the history and then applied, unchanged, to the
+last 20% to produce genuine one-step-ahead forecasts for evaluation. The final
+forecast refits the chosen order on the full history.
 """
+import warnings
+
 import numpy as np
 import pandas as pd
-import warnings
 from statsmodels.tsa.arima.model import ARIMA
-import os
-import joblib
-from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+from models.metrics import model_result, neutral_result, regression_metrics
 
 warnings.filterwarnings("ignore")
+ORDERS = [(p, 1, q) for p in (0, 1, 2) for q in (0, 1, 2) if (p, q) != (0, 0)]
+_order_cache: dict[tuple[str, str], tuple] = {}
+
+
+def _choose_order(symbol: str, train_log: pd.Series) -> tuple:
+    key = (symbol, str(train_log.index[-1].date()))
+    if key not in _order_cache:
+        best, best_aic = (1, 1, 1), np.inf
+        for order in ORDERS:
+            try:
+                aic = ARIMA(train_log.values, order=order).fit().aic
+                if aic < best_aic:
+                    best, best_aic = order, aic
+            except Exception:
+                continue
+        _order_cache[key] = best
+    return _order_cache[key]
+
 
 def forecast(df: pd.DataFrame, steps: int = 30) -> dict:
-    closes = df["close"].values.astype(float) if "close" in df.columns else df["Close"].values.astype(float)
-    symbol = df.name if hasattr(df, "name") else "unknown"
-    series = closes[-200:]  # Need more data for auto_arima
+    symbol = getattr(df, "name", "unknown")
+    closes = df["close"].astype(float)
+    if len(closes) < 120:
+        return neutral_result("ARIMA", "Not enough history to fit")
 
     try:
-        # User notebook logic: Log transform
-        df_log = np.log(series)
-        
-        # In a real pipeline, auto_arima should only be run once and saved.
-        # Here we will try to load a pre-trained order, otherwise default to (1,1,1).
-        # We will not run auto_arima dynamically on every API call because it is extremely slow.
-        model_path = os.path.join(os.path.dirname(__file__), "..", "saved_models", f"{symbol}_arima.pkl")
-        model_path_ns = os.path.join(os.path.dirname(__file__), "..", "saved_models", f"{symbol}.NS_arima.pkl")
-        target_path = model_path if os.path.exists(model_path) else (model_path_ns if os.path.exists(model_path_ns) else None)
-        
-        order = (1, 1, 1) # Default
-        
-        if target_path:
-            try:
-                saved = joblib.load(target_path)
-                if hasattr(saved, 'order'):
-                    order = saved.order
-            except:
-                pass
-                
-        # Fit ARIMA on Log Data
-        model = ARIMA(df_log, order=order)
-        fitted = model.fit()
-        
-        try:
-            os.makedirs(os.path.dirname(model_path), exist_ok=True)
-            # Just save the order to avoid pickling the massive statsmodels wrapper
-            class Stub:
-                def __init__(self, o):
-                    self.order = o
-            joblib.dump(Stub(order), model_path)
-        except Exception as e:
-            pass
-        
-        # Forecast log prices
-        forecast_obj = fitted.get_forecast(steps=steps)
-        pred_mean_log = forecast_obj.predicted_mean
-        conf_int_log  = forecast_obj.conf_int(alpha=0.05)
-        in_sample_log = fitted.fittedvalues
-        
-        # Inverse Transform (Exp) back to actual prices
-        pred_mean = np.exp(pred_mean_log)
-        conf_int = np.exp(conf_int_log)
-        in_sample = np.exp(in_sample_log)
-        
-        # Metrics on actuals
-        actuals = series[1:]
-        residuals = actuals - in_sample[-len(actuals):]
-        rmse = float(np.sqrt(np.mean(residuals ** 2)))
-        mae  = float(np.mean(np.abs(residuals)))
-        
-        # Directional Accuracy
-        actual_dir  = np.sign(np.diff(actuals[-31:]))
-        pred_dir    = np.sign(np.diff(in_sample[-31:]))
-        if len(actual_dir) > 0 and len(pred_dir) > 0:
-            da = float(np.mean(actual_dir == pred_dir))
-        else:
-            da = 0.5
-        
-        current = float(series[-1])
-        points = []
-        for i, (mean, low, high) in enumerate(
-            zip(pred_mean, conf_int.iloc[:, 0], conf_int.iloc[:, 1]), 1
-        ):
-            points.append({
-                "day": i,
-                "value": round(float(mean), 2),
-                "lower": round(float(low), 2),
-                "upper": round(float(high), 2),
-            })
+        log_p = np.log(closes)
+        split = int(len(log_p) * 0.8)
+        order = _choose_order(symbol, log_p.iloc[:split])
 
-        expected_return = float((pred_mean.iloc[0] - current) / current)
-        direction = "UP" if expected_return > 0.001 else "DOWN" if expected_return < -0.001 else "HOLD"
-        
-        confidence = min(95.0, max(50.0, 50 + (da - 0.5) * 100))
+        # Out-of-sample evaluation: train-period parameters applied to the whole series.
+        train_fit = ARIMA(log_p.iloc[:split].values, order=order).fit()
+        applied = train_fit.apply(log_p.values)
+        one_step = applied.get_prediction(start=split, end=len(log_p) - 1).predicted_mean
+        prev = log_p.values[split - 1:-1]
+        pred_ret = np.exp(one_step - prev) - 1
+        actual_ret = np.exp(log_p.values[split:] - prev) - 1
+        metrics = regression_metrics(actual_ret, pred_ret)
 
-        return {
-            "model": "ARIMA",
-            "order": str(order),
-            "description": "ARIMA fitted on Log-Transformed Close prices.",
-            "nextDay":   round(float(pred_mean.iloc[0]), 2),
-            "nextWeek":  round(float(pred_mean.iloc[min(4, steps-1)]), 2),
-            "nextMonth": round(float(pred_mean.iloc[-1]), 2),
-            "predicted_return": expected_return,
-            "predicted_price": float(pred_mean.iloc[0]),
-            "direction": direction,
-            "confidence": round(confidence, 2),
-            "rmse": round(rmse, 4),
-            "mae":  round(mae, 4),
-            "mape": 0.0,
-            "directionalAccuracy": da,
-            "forecastPoints": points,
-            "error": None,
-        }
-    except Exception as e:
-        return {
-            "model": "ARIMA", "order": "(1,1,1)",
-            "direction": "HOLD", "confidence": 50.0,
-            "predicted_return": 0.0, "predicted_price": 0.0,
-            "metrics": {"rmse": 0, "mae": 0, "directionalAccuracy": 0.5},
-            "error": str(e)
-        }
+        # Forecast: refit on all data.
+        fit = ARIMA(log_p.values, order=order).fit()
+        fc = fit.get_forecast(steps=steps)
+        mean = np.exp(fc.predicted_mean)
+        ci = np.exp(fc.conf_int(alpha=0.05))
+        current = float(closes.iloc[-1])
+        expected_return = float(mean[0] / current - 1)
+
+        points = [{"day": i + 1, "value": round(float(m), 2),
+                   "lower": round(float(lo), 2), "upper": round(float(hi), 2)}
+                  for i, (m, lo, hi) in enumerate(zip(mean, ci[:, 0], ci[:, 1]))]
+
+        return model_result(
+            "ARIMA", expected_return, current, metrics,
+            description=f"ARIMA{order} on log closing prices, order chosen by AIC.",
+            order=str(order),
+            nextWeek=round(float(mean[min(4, steps - 1)]), 2),
+            nextMonth=round(float(mean[-1]), 2),
+            forecastPoints=points,
+        )
+    except Exception as exc:
+        return neutral_result("ARIMA", str(exc))

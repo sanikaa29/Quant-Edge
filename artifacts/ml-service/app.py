@@ -12,9 +12,11 @@ Endpoints:
   GET  /ml/rankings                   — ensemble-ranked stock list
   POST /ml/build-portfolio            — auto-build optimized portfolio
 
-Upstox data override:
-  If UPSTOX_ACCESS_TOKEN env var is set, live data is fetched from Upstox API.
-  Otherwise, simulated OHLCV data is used (identical model logic).
+Market data: daily NSE history from Yahoo Finance (see models/data.py), with a
+clearly labelled simulated fallback when it is unavailable.
+
+Access: when ML_SERVICE_KEY is set, every request except /ml/healthz must send
+the same value in the X-ML-Key header (the API server does this automatically).
 """
 
 import os
@@ -22,6 +24,13 @@ import sys
 import time
 import json
 import logging
+
+# Load the project-root .env (shared with the API server) when python-dotenv is installed.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env"))
+except ImportError:
+    pass
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
@@ -36,22 +45,32 @@ log = logging.getLogger(__name__)
 
 # ── App ──────────────────────────────────────────────────────────────────────
 app = Flask(__name__)
-CORS(app, origins="*")
+# The browser never calls this service directly; the API server proxies to it.
+_origins = [o.strip() for o in os.getenv("ML_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+if _origins:
+    CORS(app, origins=_origins)
+
+ML_SERVICE_KEY = os.getenv("ML_SERVICE_KEY", "")
+if not ML_SERVICE_KEY:
+    log.warning("ML_SERVICE_KEY is not set: the ML service accepts requests from anyone who can reach it")
+
+
+@app.before_request
+def _check_service_key():
+    if not ML_SERVICE_KEY or request.path == "/ml/healthz":
+        return None
+    import hmac
+    if not hmac.compare_digest(request.headers.get("X-ML-Key", ""), ML_SERVICE_KEY):
+        return jsonify({"error": "unauthorized"}), 401
+    return None
 
 # ── Models (lazy-imported to speed startup) ──────────────────────────────────
-from models.data        import get_ohlcv, get_current_price, get_day_open_price, list_symbols, get_stock_info
-from models.arima_model import forecast as arima_forecast
-from models.xgboost_model import forecast as xgb_forecast
-from models.neural_model  import forecast as nn_forecast
-from models import ensemble as ens_module
+from models.data        import get_ohlcv, get_market_index, list_symbols
+from models.pipeline    import forecast_symbol as pipeline_forecast
 from models.regime        import detect_regime
 from models.optimization  import optimize_portfolio, rank_stocks, build_portfolio
 from models.monte_carlo   import run_monte_carlo
 from models.stress_test   import run_stress_test
-
-# ── Simple in-memory cache (avoids re-fitting on every request) ───────────────
-_cache: dict = {}
-CACHE_TTL = 14400  # 4 hours
 
 # ── Rankings cache (separate, longer TTL because ranking is expensive) ────────
 _rankings_cache: dict = {"data": None, "timestamp": 0}
@@ -65,75 +84,34 @@ import threading
 from models.backtester import run_backtest_job
 
 def _warmup_cache_bg():
-    """Warms up the ML rankings cache in the background on startup."""
-    try:
-        log.info("Background cache warmup: ranking all stocks...")
-        t0 = time.time()
-        _rankings_cache["data"] = rank_stocks()
-        _rankings_cache["timestamp"] = time.time()
-        log.info("Background cache warmup complete in %.1fms", (time.time() - t0) * 1000)
-    except Exception as e:
-        log.error("Background cache warmup failed: %s", e)
+    """Ranks all stocks on startup, then refreshes the rankings every RANKINGS_CACHE_TTL seconds."""
+    while True:
+        try:
+            log.info("Ranking all stocks in the background...")
+            t0 = time.time()
+            _rankings_cache["data"] = rank_stocks()
+            _rankings_cache["timestamp"] = time.time()
+            log.info("Rankings refreshed in %.1fs", time.time() - t0)
+        except Exception as e:
+            log.error("Background ranking failed: %s", e)
+        time.sleep(RANKINGS_CACHE_TTL)
 
 # Trigger the background warmup thread immediately
 threading.Thread(target=_warmup_cache_bg, daemon=True).start()
 
 @app.route("/ml/backtest", methods=["POST"])
 def trigger_backtest():
-    payload = request.json
+    payload = request.get_json(silent=True) or {}
     job_id = payload.get("id")
-    webhook_url = os.getenv("NODE_API_URL", "http://localhost:4000") + "/api/backtests/callback"
-    threading.Thread(target=run_backtest_job, args=(job_id, payload, webhook_url)).start()
+    if job_id is None or not payload.get("symbols"):
+        return jsonify({"error": "id and symbols are required"}), 400
+    webhook_url = payload.get("callback_url") or (os.getenv("NODE_API_URL", "http://localhost:3000") + "/api/backtests/callback")
+    threading.Thread(target=run_backtest_job, args=(job_id, payload, webhook_url), daemon=True).start()
     return jsonify({"status": "accepted", "job_id": job_id})
 
 
-def _cache_key(symbol: str) -> str:
-    bucket = int(time.time() // CACHE_TTL)
-    return f"{symbol}:{bucket}"
-
-
 def _run_forecast(symbol: str) -> dict:
-    key = _cache_key(symbol)
-    if key in _cache:
-        log.info("cache hit: %s", symbol)
-        res = _cache[key].copy()
-        res["_cached"] = True
-        return res
-
-    log.info("fitting models for %s", symbol)
-    t0 = time.time()
-
-    df = get_ohlcv(symbol, days=252)
-
-    current = get_current_price(symbol)
-    info    = get_stock_info(symbol)
-
-    arima  = arima_forecast(df, steps=30)
-    xgb    = xgb_forecast(df, steps=30)
-    nn     = nn_forecast(df, steps=30)
-    ens    = ens_module.combine(arima, xgb, nn, current)
-    regime = detect_regime(df)
-
-    result = {
-        "symbol":      symbol,
-        "company":     info.get("company", symbol),
-        "sector":      info.get("sector", "Unknown"),
-        "currentPrice": current,
-        "arima":       arima,
-        "xgboost":     xgb,
-        "neuralNet":   nn,
-        "ensemble":    ens,
-        "regime":      regime,
-        "computedAt":  time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "computeMs":   round((time.time() - t0) * 1000),
-    }
-
-    _cache[key] = result
-    
-    res = result.copy()
-    res["_cached"] = False
-    log.info("forecast complete for %s in %.1fms", symbol, result["computeMs"])
-    return res
+    return pipeline_forecast(symbol)
 
 
 # ── Routes ───────────────────────────────────────────────────────────────────
@@ -143,9 +121,34 @@ def healthz():
     return jsonify({"status": "ok", "service": "ml"})
 
 
+@app.route("/ml/quotes")
+def quotes():
+    """Latest close and open for every symbol, so the API server prices trades
+    from the same history the models use (when no live ICICI feed is connected)."""
+    out = {}
+    for symbol in list_symbols():
+        try:
+            df = get_ohlcv(symbol, days=60)
+            out[symbol] = {
+                "price": round(float(df["close"].iloc[-1]), 2),
+                "open": round(float(df["open"].iloc[-1]), 2),
+                "prevClose": round(float(df["close"].iloc[-2]), 2),
+                "date": str(df.index[-1].date()),
+                "source": df.attrs.get("source", "simulated"),
+            }
+        except Exception as e:
+            log.warning("quote error for %s: %s", symbol, e)
+    return jsonify(out)
+
+
+KNOWN_SYMBOLS = set(list_symbols())
+
+
 @app.route("/ml/forecast/<symbol>")
 def forecast_symbol(symbol: str):
-    symbol = symbol.upper().strip()
+    symbol = symbol.upper().strip().replace(".NS", "")
+    if symbol not in KNOWN_SYMBOLS:
+        return jsonify({"error": f"Unknown symbol: {symbol}"}), 404
     try:
         return jsonify(_run_forecast(symbol))
     except Exception as e:
@@ -161,24 +164,24 @@ def forecast_batch():
         return jsonify({"error": "symbols list required"}), 400
 
     results = {}
-    for symbol in symbols[:10]:  # cap at 10
+    for symbol in [s for s in symbols if s.replace(".NS", "") in KNOWN_SYMBOLS][:10]:  # cap at 10
         try:
             results[symbol] = _run_forecast(symbol)
         except Exception as e:
             results[symbol] = {"error": str(e)}
-        import time
-        time.sleep(1) # prevent CPU overload
 
     return jsonify(results)
 
 
 @app.route("/ml/regime")
 def regime_market():
-    """NIFTY 50 proxy: use RELIANCE as market proxy for regime detection."""
-    symbol = request.args.get("symbol", "RELIANCE").upper()
+    """Market regime from the NIFTY 50 index (or ?symbol=XYZ for a single stock)."""
+    symbol = request.args.get("symbol", "").upper()
     try:
-        df     = get_ohlcv(symbol, days=252)
+        df     = get_ohlcv(symbol, days=252) if symbol else get_market_index(days=252)
         result = detect_regime(df)
+        result["basis"] = symbol or "NIFTY 50"
+        result["dataSource"] = df.attrs.get("source", "simulated")
         return jsonify(result)
     except Exception as e:
         log.exception("regime error")
@@ -230,12 +233,14 @@ def signals():
     Defaults to top 10 NIFTY stocks.
     """
     raw     = request.args.get("symbols", "")
-    symbols = [s.upper().strip() for s in raw.split(",") if s.strip()]
+    symbols = [s.upper().strip().replace(".NS", "") for s in raw.split(",") if s.strip()]
+    symbols = [s for s in symbols if s in KNOWN_SYMBOLS]
     if not symbols:
         symbols = list_symbols()[:10]
 
     out = []
     for symbol in symbols:
+        fc = {}
         try:
             fc = _run_forecast(symbol)
             ens = fc["ensemble"]
@@ -259,13 +264,11 @@ def signals():
                 "nextDay":             ens["nextDay"],
                 "nextWeek":            ens["nextWeek"],
                 "currentPrice":        fc["currentPrice"],
+                "dataSource":          fc["dataSource"],
             })
         except Exception as e:
             log.warning("signal error for %s: %s", symbol, e)
             
-        if not fc.get("_cached", False):
-            import time
-            time.sleep(1) # delay to prevent CPU limits/OOM on Render
 
 
     # Sort by confidence descending
@@ -280,7 +283,7 @@ def model_performance():
     stats: dict = {
         "ARIMA":          {"rmse": [], "mae": [], "mape": [], "da": []},
         "XGBoost":        {"rmse": [], "mae": [], "mape": [], "da": []},
-        "Neural Net (MLP)": {"rmse": [], "mae": [], "mape": [], "da": []},
+        "LSTM":           {"rmse": [], "mae": [], "mape": [], "da": []},
         "Ensemble":       {"rmse": [], "mae": [], "mape": [], "da": []},
     }
 
@@ -290,20 +293,18 @@ def model_performance():
             for model_key, model_name in [
                 ("arima",    "ARIMA"),
                 ("xgboost",  "XGBoost"),
-                ("neuralNet","Neural Net (MLP)"),
+                ("neuralNet","LSTM"),
                 ("ensemble", "Ensemble"),
             ]:
                 m = fc.get(model_key, {})
                 s = stats[model_name]
-                if m.get("rmse"):    s["rmse"].append(m["rmse"])
-                if m.get("mae"):     s["mae"].append(m["mae"])
-                if m.get("mape"):    s["mape"].append(m["mape"])
-                if m.get("directionalAccuracy"): s["da"].append(m["directionalAccuracy"])
+                if m.get("error"):
+                    continue
+                if m.get("rmse") is not None: s["rmse"].append(m["rmse"])
+                if m.get("mae") is not None:  s["mae"].append(m["mae"])
+                if m.get("directionalAccuracy") is not None: s["da"].append(m["directionalAccuracy"])
         except Exception:
-            pass
-            
-        import time
-        time.sleep(1) # prevent CPU limits/OOM on Render
+            log.exception("model-performance error for %s", symbol)
 
     result = []
     for model_name, s in stats.items():
@@ -312,12 +313,12 @@ def model_performance():
             "model":               model_name,
             "avgRmse":             avg(s["rmse"]),
             "avgMae":              avg(s["mae"]),
-            "avgMape":             avg(s["mape"]),
             "avgDirectionalAccuracy": avg(s["da"]),
         })
 
     result.sort(key=lambda x: -x["avgDirectionalAccuracy"])
-    return jsonify({"models": result, "evaluatedOn": symbols})
+    return jsonify({"models": result, "evaluatedOn": symbols,
+                    "note": "Out-of-sample next-day return errors (percentage points) and directional accuracy."})
 
 
 # ── Portfolio Optimization Routes ────────────────────────────────────────────
@@ -369,8 +370,7 @@ def rankings():
     now = time.time()
 
     # Check cache
-    if (_rankings_cache["data"] is not None and
-            now - _rankings_cache["timestamp"] < RANKINGS_CACHE_TTL):
+    if _rankings_cache["data"] is not None:
         log.info("rankings cache hit")
         ranked = _rankings_cache["data"]
     else:
@@ -415,7 +415,7 @@ def build_portfolio_route():
 
     try:
         now = time.time()
-        if not (_rankings_cache["data"] is not None and now - _rankings_cache["timestamp"] < RANKINGS_CACHE_TTL):
+        if _rankings_cache["data"] is None:
             return jsonify({"error": "ML Models are currently warming up in the background. Please try again in 1 minute."}), 503
 
         result = build_portfolio(count=count, method=method, risk_free_rate=risk_free_rate, precomputed_rankings=_rankings_cache["data"])
@@ -429,6 +429,6 @@ def build_portfolio_route():
 
 # ── Run ──────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8001))
+    port = int(os.environ.get("ML_PORT", os.environ.get("PORT", 8000)))
     log.info("ML service starting on port %d", port)
     app.run(host="0.0.0.0", port=port, debug=False)

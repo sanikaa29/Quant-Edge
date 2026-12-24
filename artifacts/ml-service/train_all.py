@@ -1,7 +1,7 @@
 """
 Script to pre-train all ML models for the Watchlist universe.
 Iterates over all defined stocks in models.data.STOCKS, fetches data, 
-and calls _run_forecast to trigger on-the-fly training and saving of models.
+and runs the forecast pipeline to trigger on-the-fly training and saving of models.
 """
 
 import sys
@@ -11,8 +11,8 @@ import time
 # Add the ml-service directory to the Python path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from app import _run_forecast, get_ohlcv
-from models.data import list_symbols
+from models.data import get_ohlcv, list_symbols
+from models.pipeline import forecast_symbol
 
 def main():
     symbols = list_symbols()
@@ -25,20 +25,18 @@ def main():
         print(f"[{i+1}/{len(symbols)}] Training models for {symbol}...")
         
         try:
-            # First ensure data is available, will simulate if not Upstox
-            _ = get_ohlcv(symbol, days=252)
-            
-            # Run forecast which triggers XGBoost, Neural (LSTM), and ARIMA training
-            _run_forecast(symbol)
+            # Fetch history (Yahoo Finance, or simulated if unavailable)
+            df = get_ohlcv(symbol, days=252)
+
+            # Forecasting trains and saves the XGBoost and LSTM models
+            forecast_symbol(symbol, use_cache=False)
             success_count += 1
-            print(f"    -> Successfully trained and saved models for {symbol}.")
+            print(f"    -> Trained models for {symbol} ({df.attrs.get('source')} data).")
         except Exception as e:
             fail_count += 1
             print(f"    -> ERROR training {symbol}: {e}")
             
-        # Give CPU a breather
-        time.sleep(1)
-        
+
     print("\n--- Pre-training Complete ---")
     print(f"Successfully pre-trained: {success_count} stocks")
     print(f"Failed: {fail_count} stocks")

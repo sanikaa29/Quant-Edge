@@ -30,14 +30,11 @@ def detect_regime(df: pd.DataFrame) -> Dict[str, Any]:
     above_sma200 = current > sma200
     golden_cross = sma50 > sma200  # bullish when true
 
-    # RSI
-    delta = np.diff(closes[-16:])
-    gains = np.maximum(delta, 0)
-    losses = np.maximum(-delta, 0)
-    avg_gain = np.mean(gains[-14:]) + 1e-9
-    avg_loss = np.mean(losses[-14:]) + 1e-9
-    rs  = avg_gain / avg_loss
-    rsi = float(100 - 100 / (1 + rs))
+    # RSI(14) with Wilder's smoothing
+    delta = pd.Series(closes).diff()
+    avg_gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    avg_loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    rsi = float(100 - 100 / (1 + avg_gain / (avg_loss + 1e-9)))
 
     # Trend strength: slope of 20-day linear regression
     x = np.arange(20)
