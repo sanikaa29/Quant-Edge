@@ -27,6 +27,12 @@ const server = app.listen(port, async (err?: any) => {
   
   // Start the Icici Market Data Feed connection (falls back to simulation if no token)
   await connectIciciWSS();
+
+  // Without a live ICICI session, price from the ML service's latest daily data (refreshed every 15 min).
+  import("./lib/marketData").then(({ syncQuotesFromML }) => {
+    syncQuotesFromML();
+    setInterval(syncQuotesFromML, 15 * 60 * 1000);
+  });
   
   // Start the High-Frequency Trading Background Worker
   import("./lib/hftWorker").then(({ startHFTWorker }) => startHFTWorker());

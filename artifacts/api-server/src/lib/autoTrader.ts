@@ -6,10 +6,11 @@
  * full explainability reasoning.
  */
 
-import { db, portfoliosTable, holdingsTable, ordersTable, transactionsTable, signalsTable, autoTradesTable, usersTable } from "@workspace/db";
+import { db, portfoliosTable, holdingsTable, ordersTable, transactionsTable, autoTradesTable, usersTable } from "@workspace/db";
 import { eq, and, desc } from "drizzle-orm";
 import { getCurrentPrice, getStockInfo, getMarketRegime } from "../lib/marketData.js";
 import { generateAutoTradeReasoning } from "../lib/explainability.js";
+import { mlFetch } from "./mlClient.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -48,20 +49,18 @@ interface MLSignal {
 
 // ── ML Service Communication ───────────────────────────────────────────────────
 
-const ML_SERVICE_URL = process.env.ML_SERVICE_URL ?? "http://localhost:8001";
 
 /**
  * Fetch signals from the ML service.
- * Falls back to the database signals table if the ML service is unreachable.
+ * Throws if the ML service is unreachable, so the cycle is skipped rather than trading on stale data.
  */
 async function fetchMLSignals(): Promise<MLSignal[]> {
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    const timeout = setTimeout(() => controller.abort(), 180_000);   // first run trains models; later calls are cached
 
-    const response = await fetch(`${ML_SERVICE_URL}/ml/signals`, {
+    const response = await mlFetch(`/ml/signals`, {
       method: "GET",
-      headers: { "Accept": "application/json" },
       signal: controller.signal,
     });
 
@@ -87,23 +86,8 @@ async function fetchMLSignals(): Promise<MLSignal[]> {
       regimeContribution: s.regimeContribution ?? s.regime_contribution ?? null,
     }));
   } catch (error) {
-    // ML service is not running — fallback to database signals
-    console.warn(`[AutoTrader] ML service unavailable (${error instanceof Error ? error.message : String(error)}). Falling back to DB signals.`);
-
-    const dbSignals = await db.select().from(signalsTable).where(eq(signalsTable.status, "active"));
-
-    return dbSignals.map(s => ({
-      symbol: s.symbol,
-      company: s.company,
-      action: s.action,
-      confidence: Number(s.confidence),
-      forecastReturn: Number(s.forecastReturn),
-      regime: s.regime,
-      arimaContribution: s.arimaContribution ? Number(s.arimaContribution) : undefined,
-      lstmContribution: s.lstmContribution ? Number(s.lstmContribution) : undefined,
-      xgboostContribution: s.xgboostContribution ? Number(s.xgboostContribution) : undefined,
-      regimeContribution: s.regimeContribution ? Number(s.regimeContribution) : undefined,
-    }));
+    // Never trade on stored or stale signals: if the ML service is unavailable, skip this cycle.
+    throw new Error(`ML service unavailable (${error instanceof Error ? error.message : String(error)})`);
   }
 }
 
@@ -123,7 +107,28 @@ async function fetchMLSignals(): Promise<MLSignal[]> {
  * 5. Log every decision to the autoTrades table
  * 6. Return a summary
  */
-export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycleResult> {
+const runningUsers = new Set<number>();
+
+/**
+ * persistSkips: also store "skipped" decisions in the auto-trade log. The background
+ * worker passes false so an unchanged signal doesn't add a row every minute.
+ */
+export async function runAutoTradingCycle(
+  userId: number,
+  { persistSkips = true }: { persistSkips?: boolean } = {},
+): Promise<AutoTradeCycleResult> {
+  if (runningUsers.has(userId)) {
+    return { tradesExecuted: 0, tradeDetails: [], timestamp: new Date().toISOString(), errors: ["A cycle is already running for this user"] };
+  }
+  runningUsers.add(userId);
+  try {
+    return await runCycle(userId, persistSkips);
+  } finally {
+    runningUsers.delete(userId);
+  }
+}
+
+async function runCycle(userId: number, persistSkips: boolean): Promise<AutoTradeCycleResult> {
   const timestamp = new Date().toISOString();
   const errors: string[] = [];
   const tradeDetails: AutoTradeDecision[] = [];
@@ -158,6 +163,10 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
       holdingsMap.set(h.symbol, h);
     }
 
+    // Position sizes are a percentage of total portfolio value (cash + holdings), not of remaining cash.
+    const portfolioValue = availableCash + currentHoldings.reduce(
+      (sum, h) => sum + h.quantity * getCurrentPrice(h.symbol), 0);
+
     // 3. Fetch ML signals
     let signals: MLSignal[];
     try {
@@ -190,25 +199,27 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
           0
         );
 
-        await db.insert(autoTradesTable).values({
-          portfolioId: portfolio.id,
-          symbol: signal.symbol,
-          company,
-          action: "HOLD_SKIPPED",
-          quantity: 0,
-          price: String(currentPrice),
-          confidence: String(signal.confidence),
-          reasoning,
-          forecastReturn: String(signal.forecastReturn),
-          regime: signal.regime || regime.regime,
-          optimizationMethod: "threshold-filter",
-          modelContributions: {
-            arima: signal.arimaContribution ?? 0,
-            xgboost: signal.xgboostContribution ?? 0,
-            neuralNet: signal.lstmContribution ?? 0,
-          },
-          status: "skipped",
-        });
+        if (persistSkips) {
+          await db.insert(autoTradesTable).values({
+            portfolioId: portfolio.id,
+            symbol: signal.symbol,
+            company,
+            action: "HOLD_SKIPPED",
+            quantity: 0,
+            price: String(currentPrice),
+            confidence: String(signal.confidence),
+            reasoning,
+            forecastReturn: String(signal.forecastReturn),
+            regime: signal.regime || regime.regime,
+            optimizationMethod: "threshold-filter",
+            modelContributions: {
+              arima: signal.arimaContribution ?? 0,
+              xgboost: signal.xgboostContribution ?? 0,
+              neuralNet: signal.lstmContribution ?? 0,
+            },
+            status: "skipped",
+          });
+        }
 
         tradeDetails.push({
           symbol: signal.symbol,
@@ -230,8 +241,19 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
       if (signal.action === "BUY") {
         const existingHolding = holdingsMap.get(signal.symbol);
 
+        // One position per stock: an unchanged BUY signal must not keep adding every cycle.
+        if (existingHolding && existingHolding.quantity > 0) {
+          tradeDetails.push({
+            symbol: signal.symbol, company, action: "HOLD_SKIPPED", quantity: 0, price: currentPrice,
+            confidence: signal.confidence, forecastReturn: signal.forecastReturn,
+            regime: signal.regime || regime.regime, status: "skipped",
+            reasoning: `Already holding ${existingHolding.quantity} shares of ${signal.symbol}`,
+          });
+          continue;
+        }
+
         // Calculate position size
-        const maxPositionValue = (availableCash * maxPositionPct) / 100;
+        const maxPositionValue = Math.min(availableCash, (portfolioValue * maxPositionPct) / 100);
         const quantity = Math.floor(maxPositionValue / currentPrice);
 
         if (quantity <= 0 || availableCash < currentPrice) {
@@ -243,25 +265,27 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
             0
           );
 
-          await db.insert(autoTradesTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            action: "BUY",
-            quantity: 0,
-            price: String(currentPrice),
-            confidence: String(signal.confidence),
-            reasoning,
-            forecastReturn: String(signal.forecastReturn),
-            regime: signal.regime || regime.regime,
-            optimizationMethod: "position-sizing",
-            modelContributions: {
-              arima: signal.arimaContribution ?? 0,
-              xgboost: signal.xgboostContribution ?? 0,
-              neuralNet: signal.lstmContribution ?? 0,
-            },
-            status: "insufficient_funds",
-          });
+          if (persistSkips) {
+            await db.insert(autoTradesTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              action: "BUY",
+              quantity: 0,
+              price: String(currentPrice),
+              confidence: String(signal.confidence),
+              reasoning,
+              forecastReturn: String(signal.forecastReturn),
+              regime: signal.regime || regime.regime,
+              optimizationMethod: "position-sizing",
+              modelContributions: {
+                arima: signal.arimaContribution ?? 0,
+                xgboost: signal.xgboostContribution ?? 0,
+                neuralNet: signal.lstmContribution ?? 0,
+              },
+              status: "insufficient_funds",
+            });
+          }
 
           tradeDetails.push({
             symbol: signal.symbol,
@@ -282,104 +306,110 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
         const totalCost = quantity * currentPrice;
 
         try {
-          // Execute the BUY trade
-          if (existingHolding) {
-            // Update existing holding — calculate new average price
-            const existingQty = existingHolding.quantity;
-            const existingCost = existingQty * Number(existingHolding.buyPrice);
-            const newTotalQty = existingQty + quantity;
-            const newAvgPrice = (existingCost + totalCost) / newTotalQty;
+          await db.transaction(async (tx) => {
+            const [locked] = await tx.select().from(portfoliosTable).where(eq(portfoliosTable.id, portfolio.id)).for("update");
+            availableCash = Number(locked.cash);
+            if (availableCash < totalCost) throw new Error("Insufficient funds at execution time");
+            // Execute the BUY trade
+            if (existingHolding) {
+              // Update existing holding — calculate new average price
+              const existingQty = existingHolding.quantity;
+              const existingCost = existingQty * Number(existingHolding.buyPrice);
+              const newTotalQty = existingQty + quantity;
+              const newAvgPrice = (existingCost + totalCost) / newTotalQty;
 
-            await db.update(holdingsTable)
-              .set({
+              await tx.update(holdingsTable)
+                .set({
+                  quantity: newTotalQty,
+                  buyPrice: String(Math.round(newAvgPrice * 100) / 100),
+                })
+                .where(eq(holdingsTable.id, existingHolding.id));
+
+              // Update the map
+              holdingsMap.set(signal.symbol, {
+                ...existingHolding,
                 quantity: newTotalQty,
                 buyPrice: String(Math.round(newAvgPrice * 100) / 100),
-              })
-              .where(eq(holdingsTable.id, existingHolding.id));
+              });
+            } else {
+              // Insert new holding
+              const [newHolding] = await tx.insert(holdingsTable).values({
+                portfolioId: portfolio.id,
+                symbol: signal.symbol,
+                company,
+                sector: stockInfo.sector,
+                quantity,
+                buyPrice: String(currentPrice),
+              }).returning();
 
-            // Update the map
-            holdingsMap.set(signal.symbol, {
-              ...existingHolding,
-              quantity: newTotalQty,
-              buyPrice: String(Math.round(newAvgPrice * 100) / 100),
-            });
-          } else {
-            // Insert new holding
-            const [newHolding] = await db.insert(holdingsTable).values({
+              if (newHolding) {
+                holdingsMap.set(signal.symbol, newHolding);
+              }
+            }
+
+            // Deduct cash
+            availableCash -= totalCost;
+            await tx.update(portfoliosTable)
+              .set({ cash: String(Math.round(availableCash * 100) / 100) })
+              .where(eq(portfoliosTable.id, portfolio.id));
+
+            // Log transaction
+            await tx.insert(transactionsTable).values({
               portfolioId: portfolio.id,
               symbol: signal.symbol,
               company,
               sector: stockInfo.sector,
+              side: "BUY",
               quantity,
-              buyPrice: String(currentPrice),
-            }).returning();
+              price: String(currentPrice),
+              notes: `Auto-trade BUY: ${signal.confidence}% confidence, ${signal.forecastReturn}% forecast return`,
+              executedAt: new Date(),
+            });
 
-            if (newHolding) {
-              holdingsMap.set(signal.symbol, newHolding);
-            }
-          }
+            // Log order
+            await tx.insert(ordersTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              side: "BUY",
+              quantity,
+              price: String(currentPrice),
+              status: "executed",
+              signalSource: "auto-trade",
+              executedAt: new Date(),
+            });
 
-          // Deduct cash
-          availableCash -= totalCost;
-          await db.update(portfoliosTable)
-            .set({ cash: String(Math.round(availableCash * 100) / 100) })
-            .where(eq(portfoliosTable.id, portfolio.id));
+            // Log auto-trade with reasoning
+            const reasoning = generateAutoTradeReasoning(
+              signal,
+              { method: "position-sizing", suggestedWeight: maxPositionPct, reason: `Position sized at ${maxPositionPct}% of available cash` },
+              "BUY",
+              quantity
+            );
 
-          // Log transaction
-          await db.insert(transactionsTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            sector: stockInfo.sector,
-            side: "BUY",
-            quantity,
-            price: String(currentPrice),
-            notes: `Auto-trade BUY: ${signal.confidence}% confidence, ${signal.forecastReturn}% forecast return`,
-            executedAt: new Date(),
+            await tx.insert(autoTradesTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              action: "BUY",
+              quantity,
+              price: String(currentPrice),
+              confidence: String(signal.confidence),
+              reasoning,
+              forecastReturn: String(signal.forecastReturn),
+              regime: signal.regime || regime.regime,
+              optimizationMethod: "position-sizing",
+              modelContributions: {
+                arima: signal.arimaContribution ?? 0,
+                xgboost: signal.xgboostContribution ?? 0,
+                neuralNet: signal.lstmContribution ?? 0,
+              },
+              status: "executed",
+              executedAt: new Date(),
+            });
+
+
           });
-
-          // Log order
-          await db.insert(ordersTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            side: "BUY",
-            quantity,
-            price: String(currentPrice),
-            status: "executed",
-            signalSource: "auto-trade",
-            executedAt: new Date(),
-          });
-
-          // Log auto-trade with reasoning
-          const reasoning = generateAutoTradeReasoning(
-            signal,
-            { method: "position-sizing", suggestedWeight: maxPositionPct, reason: `Position sized at ${maxPositionPct}% of available cash` },
-            "BUY",
-            quantity
-          );
-
-          await db.insert(autoTradesTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            action: "BUY",
-            quantity,
-            price: String(currentPrice),
-            confidence: String(signal.confidence),
-            reasoning,
-            forecastReturn: String(signal.forecastReturn),
-            regime: signal.regime || regime.regime,
-            optimizationMethod: "position-sizing",
-            modelContributions: {
-              arima: signal.arimaContribution ?? 0,
-              xgboost: signal.xgboostContribution ?? 0,
-              neuralNet: signal.lstmContribution ?? 0,
-            },
-            status: "executed",
-            executedAt: new Date(),
-          });
-
           tradesExecuted++;
           tradeDetails.push({
             symbol: signal.symbol,
@@ -440,25 +470,27 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
             0
           );
 
-          await db.insert(autoTradesTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            action: "SELL",
-            quantity: 0,
-            price: String(currentPrice),
-            confidence: String(signal.confidence),
-            reasoning,
-            forecastReturn: String(signal.forecastReturn),
-            regime: signal.regime || regime.regime,
-            optimizationMethod: "position-check",
-            modelContributions: {
-              arima: signal.arimaContribution ?? 0,
-              xgboost: signal.xgboostContribution ?? 0,
-              neuralNet: signal.lstmContribution ?? 0,
-            },
-            status: "skipped",
-          });
+          if (persistSkips) {
+            await db.insert(autoTradesTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              action: "SELL",
+              quantity: 0,
+              price: String(currentPrice),
+              confidence: String(signal.confidence),
+              reasoning,
+              forecastReturn: String(signal.forecastReturn),
+              regime: signal.regime || regime.regime,
+              optimizationMethod: "position-check",
+              modelContributions: {
+                arima: signal.arimaContribution ?? 0,
+                xgboost: signal.xgboostContribution ?? 0,
+                neuralNet: signal.lstmContribution ?? 0,
+              },
+              status: "skipped",
+            });
+          }
 
           tradeDetails.push({
             symbol: signal.symbol,
@@ -479,72 +511,77 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
         try {
           const sellQuantity = existingHolding.quantity;
           const totalProceeds = sellQuantity * currentPrice;
+          await db.transaction(async (tx) => {
+            const [locked] = await tx.select().from(portfoliosTable).where(eq(portfoliosTable.id, portfolio.id)).for("update");
+            availableCash = Number(locked.cash);
 
-          // Remove holding
-          await db.delete(holdingsTable).where(eq(holdingsTable.id, existingHolding.id));
-          holdingsMap.delete(signal.symbol);
+            // Remove holding
+            await tx.delete(holdingsTable).where(eq(holdingsTable.id, existingHolding.id));
+            holdingsMap.delete(signal.symbol);
 
-          // Add cash
-          availableCash += totalProceeds;
-          await db.update(portfoliosTable)
-            .set({ cash: String(Math.round(availableCash * 100) / 100) })
-            .where(eq(portfoliosTable.id, portfolio.id));
+            // Add cash
+            availableCash += totalProceeds;
+            await tx.update(portfoliosTable)
+              .set({ cash: String(Math.round(availableCash * 100) / 100) })
+              .where(eq(portfoliosTable.id, portfolio.id));
 
-          // Log transaction
-          await db.insert(transactionsTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            sector: stockInfo.sector,
-            side: "SELL",
-            quantity: sellQuantity,
-            price: String(currentPrice),
-            notes: `Auto-trade SELL: ${signal.confidence}% confidence, ${signal.forecastReturn}% forecast return`,
-            executedAt: new Date(),
+            // Log transaction
+            await tx.insert(transactionsTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              sector: stockInfo.sector,
+              side: "SELL",
+              quantity: sellQuantity,
+              price: String(currentPrice),
+              notes: `Auto-trade SELL: ${signal.confidence}% confidence, ${signal.forecastReturn}% forecast return`,
+              executedAt: new Date(),
+            });
+
+            // Log order
+            await tx.insert(ordersTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              side: "SELL",
+              quantity: sellQuantity,
+              price: String(currentPrice),
+              status: "executed",
+              signalSource: "auto-trade",
+              executedAt: new Date(),
+            });
+
+            // Log auto-trade with reasoning
+            const reasoning = generateAutoTradeReasoning(
+              signal,
+              { method: "full-liquidation", suggestedWeight: 0, reason: "Selling entire position based on SELL signal" },
+              "SELL",
+              sellQuantity
+            );
+
+            await tx.insert(autoTradesTable).values({
+              portfolioId: portfolio.id,
+              symbol: signal.symbol,
+              company,
+              action: "SELL",
+              quantity: sellQuantity,
+              price: String(currentPrice),
+              confidence: String(signal.confidence),
+              reasoning,
+              forecastReturn: String(signal.forecastReturn),
+              regime: signal.regime || regime.regime,
+              optimizationMethod: "full-liquidation",
+              modelContributions: {
+                arima: signal.arimaContribution ?? 0,
+                xgboost: signal.xgboostContribution ?? 0,
+                neuralNet: signal.lstmContribution ?? 0,
+              },
+              status: "executed",
+              executedAt: new Date(),
+            });
+
+
           });
-
-          // Log order
-          await db.insert(ordersTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            side: "SELL",
-            quantity: sellQuantity,
-            price: String(currentPrice),
-            status: "executed",
-            signalSource: "auto-trade",
-            executedAt: new Date(),
-          });
-
-          // Log auto-trade with reasoning
-          const reasoning = generateAutoTradeReasoning(
-            signal,
-            { method: "full-liquidation", suggestedWeight: 0, reason: "Selling entire position based on SELL signal" },
-            "SELL",
-            sellQuantity
-          );
-
-          await db.insert(autoTradesTable).values({
-            portfolioId: portfolio.id,
-            symbol: signal.symbol,
-            company,
-            action: "SELL",
-            quantity: sellQuantity,
-            price: String(currentPrice),
-            confidence: String(signal.confidence),
-            reasoning,
-            forecastReturn: String(signal.forecastReturn),
-            regime: signal.regime || regime.regime,
-            optimizationMethod: "full-liquidation",
-            modelContributions: {
-              arima: signal.arimaContribution ?? 0,
-              xgboost: signal.xgboostContribution ?? 0,
-              neuralNet: signal.lstmContribution ?? 0,
-            },
-            status: "executed",
-            executedAt: new Date(),
-          });
-
           tradesExecuted++;
           tradeDetails.push({
             symbol: signal.symbol,
@@ -601,25 +638,27 @@ export async function runAutoTradingCycle(userId: number): Promise<AutoTradeCycl
           0
         );
 
-        await db.insert(autoTradesTable).values({
-          portfolioId: portfolio.id,
-          symbol: signal.symbol,
-          company,
-          action: "HOLD_SKIPPED",
-          quantity: 0,
-          price: String(currentPrice),
-          confidence: String(signal.confidence),
-          reasoning,
-          forecastReturn: String(signal.forecastReturn),
-          regime: signal.regime || regime.regime,
-          optimizationMethod: "hold-signal",
-          modelContributions: {
-            arima: signal.arimaContribution ?? 0,
-            xgboost: signal.xgboostContribution ?? 0,
-            neuralNet: signal.lstmContribution ?? 0,
-          },
-          status: "skipped",
-        });
+        if (persistSkips) {
+          await db.insert(autoTradesTable).values({
+            portfolioId: portfolio.id,
+            symbol: signal.symbol,
+            company,
+            action: "HOLD_SKIPPED",
+            quantity: 0,
+            price: String(currentPrice),
+            confidence: String(signal.confidence),
+            reasoning,
+            forecastReturn: String(signal.forecastReturn),
+            regime: signal.regime || regime.regime,
+            optimizationMethod: "hold-signal",
+            modelContributions: {
+              arima: signal.arimaContribution ?? 0,
+              xgboost: signal.xgboostContribution ?? 0,
+              neuralNet: signal.lstmContribution ?? 0,
+            },
+            status: "skipped",
+          });
+        }
 
         tradeDetails.push({
           symbol: signal.symbol,

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { db, usersTable, portfoliosTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
-import { hashPassword, verifyPassword, generateToken } from "../lib/auth.js";
+import { hashPassword, verifyPassword, needsRehash, generateToken } from "../lib/auth.js";
 import { RegisterBody, LoginBody } from "@workspace/api-zod";
 
 const router = Router();
@@ -35,6 +35,9 @@ router.post("/auth/login", async (req, res): Promise<void> => {
   if (!user || !verifyPassword(password, user.password)) {
     res.status(401).json({ error: "Invalid credentials" });
     return;
+  }
+  if (needsRehash(user.password)) {
+    await db.update(usersTable).set({ password: hashPassword(password) }).where(eq(usersTable.id, user.id));
   }
   const token = generateToken(user.id, user.email);
   res.json({ token, user: { id: user.id, email: user.email, name: user.name, createdAt: user.createdAt } });

@@ -10,8 +10,9 @@ import { Router } from "express";
 import { requireAuth } from "../middlewares/requireAuth.js";
 import { db, portfoliosTable, holdingsTable, transactionsTable } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
-import { getCurrentPrice, getDayOpenPrice, getStockInfo } from "../lib/marketData.js";
+import { getCurrentPrice, getDayOpenPrice, getStockInfo, isKnownSymbol } from "../lib/marketData.js";
 import type { Request } from "express";
+import { mlFetch } from "../lib/mlClient.js";
 const router = Router();
 type AuthReq = Request & { userId: number };
 
@@ -121,140 +122,130 @@ router.get("/portfolio/holdings", requireAuth, async (req, res): Promise<void> =
   })));
 });
 
+class TradeError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+/** Validates a trade request and returns the server-side execution price. */
+function parseTrade(body: any): { symbol: string; quantity: number; price: number } {
+  const symbol = typeof body?.symbol === "string" ? body.symbol.trim().toUpperCase() : "";
+  const quantity = Number(body?.quantity);
+  if (!symbol) throw new TradeError(400, "symbol is required");
+  if (!Number.isInteger(quantity) || quantity <= 0) throw new TradeError(400, "quantity must be a positive integer");
+  if (!isKnownSymbol(symbol)) throw new TradeError(400, `Unknown symbol: ${symbol}`);
+  // The client never sets the price: trades execute at the server's current market price.
+  const price = getCurrentPrice(symbol);
+  if (!(price > 0)) throw new TradeError(503, `No market price available for ${symbol}`);
+  return { symbol, quantity, price: Math.round(price * 100) / 100 };
+}
+
+function sendTradeError(res: any, err: unknown): void {
+  if (err instanceof TradeError) { res.status(err.status).json({ error: err.message }); return; }
+  console.error(err);
+  res.status(500).json({ error: "Trade failed" });
+}
+
 // ── POST /portfolio/buy ─────────────────────────────────────────────────────
 router.post("/portfolio/buy", requireAuth, async (req, res): Promise<void> => {
-  const userId   = (req as AuthReq).userId;
-  const { symbol: rawSymbol, quantity: rawQty, price: rawPrice } = req.body ?? {};
-  const symbol   = (typeof rawSymbol === "string" && rawSymbol.trim()) ? rawSymbol.trim().toUpperCase() : null;
-  const quantity = typeof rawQty === "number" && Number.isInteger(rawQty) && rawQty > 0 ? rawQty : parseInt(rawQty);
-  if (!symbol)           { res.status(400).json({ error: "symbol is required" }); return; }
-  if (!(quantity > 0))   { res.status(400).json({ error: "quantity must be a positive integer" }); return; }
+  const userId = (req as AuthReq).userId;
+  try {
+    const { symbol, quantity, price } = parseTrade(req.body);
+    const info = getStockInfo(symbol);
+    const cost = Math.round(price * quantity * 100) / 100;
 
-  const portfolio = await getUserPortfolio(userId);
-  if (!portfolio) { res.status(404).json({ error: "Portfolio not found" }); return; }
+    // One transaction with the portfolio row locked, so concurrent requests can't double-spend.
+    const result = await db.transaction(async (tx) => {
+      const [portfolio] = await tx.select().from(portfoliosTable)
+        .where(eq(portfoliosTable.userId, userId)).for("update");
+      if (!portfolio) throw new TradeError(404, "Portfolio not found");
 
-  const price  = (typeof rawPrice === "number" && rawPrice > 0) ? rawPrice : getCurrentPrice(symbol);
-  const cost   = price * quantity;
-  const cash   = Number(portfolio.cash);
+      const cash = Number(portfolio.cash);
+      if (cost > cash) {
+        throw new TradeError(400, `Insufficient funds. Need ₹${cost.toLocaleString()}, have ₹${cash.toLocaleString()}`);
+      }
 
-  if (cost > cash) {
-    res.status(400).json({
-      error: `Insufficient funds. Need ₹${cost.toLocaleString()}, have ₹${cash.toLocaleString()}`,
+      const [existing] = await tx.select().from(holdingsTable)
+        .where(and(eq(holdingsTable.portfolioId, portfolio.id), eq(holdingsTable.symbol, symbol)));
+      if (existing) {
+        const newQty = existing.quantity + quantity;
+        const newAvg = (Number(existing.buyPrice) * existing.quantity + price * quantity) / newQty;
+        await tx.update(holdingsTable)
+          .set({ quantity: newQty, buyPrice: String(Math.round(newAvg * 100) / 100) })
+          .where(eq(holdingsTable.id, existing.id));
+      } else {
+        await tx.insert(holdingsTable).values({
+          portfolioId: portfolio.id, symbol, company: info.company, sector: info.sector,
+          quantity, buyPrice: String(price),
+        });
+      }
+
+      const cashAfter = Math.round((cash - cost) * 100) / 100;
+      await tx.update(portfoliosTable).set({ cash: String(cashAfter) }).where(eq(portfoliosTable.id, portfolio.id));
+      await tx.insert(transactionsTable).values({
+        portfolioId: portfolio.id, symbol, company: info.company, sector: info.sector,
+        side: "BUY", quantity, price: String(price),
+      });
+      return cashAfter;
     });
-    return;
-  }
 
-  const info = getStockInfo(symbol);
-
-  // Check if holding exists → update avg buy price
-  const [existing] = await db.select().from(holdingsTable)
-    .where(and(eq(holdingsTable.portfolioId, portfolio.id), eq(holdingsTable.symbol, symbol)));
-
-  if (existing) {
-    const newQty     = existing.quantity + quantity;
-    const newAvgPrice = (Number(existing.buyPrice) * existing.quantity + price * quantity) / newQty;
-    await db.update(holdingsTable)
-      .set({ quantity: newQty, buyPrice: String(Math.round(newAvgPrice * 100) / 100) })
-      .where(eq(holdingsTable.id, existing.id));
-  } else {
-    await db.insert(holdingsTable).values({
-      portfolioId: portfolio.id,
-      symbol,
-      company:     (info as any).company ?? symbol,
-      sector:      (info as any).sector  ?? "Unknown",
-      quantity,
-      buyPrice:    String(Math.round(price * 100) / 100),
+    res.json({
+      success: true,
+      message: `Bought ${quantity} shares of ${symbol} @ ₹${price.toLocaleString()}`,
+      cost,
+      cashRemaining: result,
     });
+  } catch (err) {
+    sendTradeError(res, err);
   }
-
-  // Deduct cash
-  await db.update(portfoliosTable)
-    .set({ cash: String(Math.round((cash - cost) * 100) / 100) })
-    .where(eq(portfoliosTable.id, portfolio.id));
-
-  // Log transaction
-  await db.insert(transactionsTable).values({
-    portfolioId: portfolio.id,
-    symbol,
-    company:     (info as any).company ?? symbol,
-    sector:      (info as any).sector  ?? "Unknown",
-    side:        "BUY",
-    quantity,
-    price:       String(Math.round(price * 100) / 100),
-  });
-
-  res.json({
-    success: true,
-    message: `Bought ${quantity} shares of ${symbol} @ ₹${price.toLocaleString()}`,
-    cost:    Math.round(cost * 100) / 100,
-    cashRemaining: Math.round((cash - cost) * 100) / 100,
-  });
 });
 
 // ── POST /portfolio/sell ────────────────────────────────────────────────────
 router.post("/portfolio/sell", requireAuth, async (req, res): Promise<void> => {
-  const userId   = (req as AuthReq).userId;
-  const { symbol: rawSymbol, quantity: rawQty, price: rawPrice } = req.body ?? {};
-  const symbol   = (typeof rawSymbol === "string" && rawSymbol.trim()) ? rawSymbol.trim().toUpperCase() : null;
-  const quantity = typeof rawQty === "number" && Number.isInteger(rawQty) && rawQty > 0 ? rawQty : parseInt(rawQty);
-  if (!symbol)         { res.status(400).json({ error: "symbol is required" }); return; }
-  if (!(quantity > 0)) { res.status(400).json({ error: "quantity must be a positive integer" }); return; }
+  const userId = (req as AuthReq).userId;
+  try {
+    const { symbol, quantity, price } = parseTrade(req.body);
+    const info = getStockInfo(symbol);
+    const proceeds = Math.round(price * quantity * 100) / 100;
 
-  const portfolio = await getUserPortfolio(userId);
-  if (!portfolio) { res.status(404).json({ error: "Portfolio not found" }); return; }
+    const result = await db.transaction(async (tx) => {
+      const [portfolio] = await tx.select().from(portfoliosTable)
+        .where(eq(portfoliosTable.userId, userId)).for("update");
+      if (!portfolio) throw new TradeError(404, "Portfolio not found");
 
-  const price    = (typeof rawPrice === "number" && rawPrice > 0) ? rawPrice : getCurrentPrice(symbol);
-  const proceeds = price * quantity;
+      const [holding] = await tx.select().from(holdingsTable)
+        .where(and(eq(holdingsTable.portfolioId, portfolio.id), eq(holdingsTable.symbol, symbol)));
+      if (!holding || holding.quantity < quantity) {
+        throw new TradeError(400, `Cannot sell ${quantity} shares. You hold ${holding?.quantity ?? 0} shares of ${symbol}.`);
+      }
 
-  const [holding] = await db.select().from(holdingsTable)
-    .where(and(eq(holdingsTable.portfolioId, portfolio.id), eq(holdingsTable.symbol, symbol)));
+      const pnl = Math.round((price - Number(holding.buyPrice)) * quantity * 100) / 100;
+      if (holding.quantity === quantity) {
+        await tx.delete(holdingsTable).where(eq(holdingsTable.id, holding.id));
+      } else {
+        await tx.update(holdingsTable).set({ quantity: holding.quantity - quantity }).where(eq(holdingsTable.id, holding.id));
+      }
 
-  if (!holding || holding.quantity < quantity) {
-    res.status(400).json({
-      error: `Cannot sell ${quantity} shares. You hold ${holding?.quantity ?? 0} shares of ${symbol}.`,
+      const cashAfter = Math.round((Number(portfolio.cash) + proceeds) * 100) / 100;
+      await tx.update(portfoliosTable).set({ cash: String(cashAfter) }).where(eq(portfoliosTable.id, portfolio.id));
+      await tx.insert(transactionsTable).values({
+        portfolioId: portfolio.id, symbol, company: info.company, sector: info.sector,
+        side: "SELL", quantity, price: String(price), notes: `P&L: ₹${pnl}`,
+      });
+      return { pnl, cashAfter };
     });
-    return;
+
+    res.json({
+      success: true,
+      message: `Sold ${quantity} shares of ${symbol} @ ₹${price.toLocaleString()}`,
+      proceeds,
+      pnl: result.pnl,
+      cashNow: result.cashAfter,
+    });
+  } catch (err) {
+    sendTradeError(res, err);
   }
-
-  const pnl = (price - Number(holding.buyPrice)) * quantity;
-
-  if (holding.quantity === quantity) {
-    await db.delete(holdingsTable).where(eq(holdingsTable.id, holding.id));
-  } else {
-    await db.update(holdingsTable)
-      .set({ quantity: holding.quantity - quantity })
-      .where(eq(holdingsTable.id, holding.id));
-  }
-
-  const info = getStockInfo(symbol);
-
-  // Add cash from sale
-  await db.update(portfoliosTable)
-    .set({ cash: String(Math.round((Number(portfolio.cash) + proceeds) * 100) / 100) })
-    .where(eq(portfoliosTable.id, portfolio.id));
-
-  // Log transaction
-  await db.insert(transactionsTable).values({
-    portfolioId: portfolio.id,
-    symbol,
-    company:     (info as any).company ?? symbol,
-    sector:      (info as any).sector  ?? "Unknown",
-    side:        "SELL",
-    quantity,
-    price:       String(Math.round(price * 100) / 100),
-    notes:       `P&L: ₹${Math.round(pnl * 100) / 100}`,
-  });
-
-  res.json({
-    success:  true,
-    message:  `Sold ${quantity} shares of ${symbol} @ ₹${price.toLocaleString()}`,
-    proceeds: Math.round(proceeds * 100) / 100,
-    pnl:      Math.round(pnl * 100) / 100,
-    cashNow:  Math.round((Number(portfolio.cash) + proceeds) * 100) / 100,
-  });
 });
 
-// ── GET /portfolio/transactions ─────────────────────────────────────────────
 router.get("/portfolio/transactions", requireAuth, async (req, res): Promise<void> => {
   const userId   = (req as AuthReq).userId;
   const portfolio = await getUserPortfolio(userId);
@@ -311,7 +302,6 @@ router.post("/portfolio/optimize", requireAuth, async (req, res): Promise<void> 
   const { method, numStocks } = req.body; // e.g. "markowitz" or "hrp"
 
   try {
-    const mlUrl = process.env.ML_SERVICE_URL || "http://localhost:5000";
     const activeMethod = (method === "hrp" ? "hrp" : "markowitz");
     let allocations: any[] = [];
 
@@ -325,9 +315,8 @@ router.post("/portfolio/optimize", requireAuth, async (req, res): Promise<void> 
         return;
       }
 
-      const pyRes = await fetch(`${mlUrl}/ml/optimize`, {
+      const pyRes = await mlFetch(`/ml/optimize`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ symbols: symbolsToOptimize.map(s => s + ".NS"), method: method || "markowitz" })
       });
 
@@ -336,7 +325,7 @@ router.post("/portfolio/optimize", requireAuth, async (req, res): Promise<void> 
         return;
       }
 
-      const pyData = await pyRes.json();
+      const pyData = (await pyRes.json()) as any;
       const weights = pyData[activeMethod]?.weights || {};
       
       allocations = symbolsToOptimize.map((sym, idx) => {
@@ -356,7 +345,7 @@ router.post("/portfolio/optimize", requireAuth, async (req, res): Promise<void> 
     // Case 2: Build New Portfolio
     else {
       const count = numStocks || 10;
-      const pyRes = await fetch(`${mlUrl}/ml/build-portfolio`, {
+      const pyRes = await mlFetch(`/ml/build-portfolio`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ count: count, method: method || "markowitz", riskTolerance: "medium" })
@@ -365,14 +354,14 @@ router.post("/portfolio/optimize", requireAuth, async (req, res): Promise<void> 
       if (!pyRes.ok) {
         let errMsg = "ML Service build portfolio failed";
         try {
-          const errData = await pyRes.json();
+          const errData = (await pyRes.json()) as any;
           if (errData.error) errMsg = errData.error;
         } catch(e) {}
         res.status(pyRes.status === 503 ? 503 : 500).json({ error: errMsg });
         return;
       }
 
-      const pyData = await pyRes.json();
+      const pyData = (await pyRes.json()) as any;
       const stocksInfo = pyData.stocks || [];
       const weights = pyData.optimization?.[activeMethod]?.weights || {};
       

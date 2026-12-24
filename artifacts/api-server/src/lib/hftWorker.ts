@@ -17,7 +17,10 @@ export function startHFTWorker() {
   logger.info(`[HFT Worker] Started. Polling interval: ${POLLING_INTERVAL_MS / 1000}s`);
   
   // Start the perpetual loop
+  let cycleInProgress = false;
   setInterval(async () => {
+    if (cycleInProgress) return;   // a slow cycle must not overlap the next one
+    cycleInProgress = true;
     try {
       // Find all users who have enabled auto-trading
       const enabledUsers = await db.select()
@@ -34,21 +37,23 @@ export function startHFTWorker() {
       // Process each user
       for (const user of enabledUsers) {
         try {
-          const result = await runAutoTradingCycle(user.id);
+          const result = await runAutoTradingCycle(user.id, { persistSkips: false });
           
           if (result.tradesExecuted > 0) {
-            logger.info(`[HFT Worker] Executed ${result.tradesExecuted} trades for user ${user.username}`);
+            logger.info(`[HFT Worker] Executed ${result.tradesExecuted} trades for user ${user.email}`);
           }
           
           if (result.errors && result.errors.length > 0 && !result.errors.includes("No signals available")) {
-            logger.warn(`[HFT Worker] Errors for user ${user.username}: ${result.errors.join(", ")}`);
+            logger.warn(`[HFT Worker] Errors for user ${user.email}: ${result.errors.join(", ")}`);
           }
         } catch (userErr) {
-          logger.error(`[HFT Worker] Failed to process user ${user.username}:`, userErr);
+          logger.error({ err: userErr }, `[HFT Worker] Failed to process user ${user.email}`);
         }
       }
     } catch (err) {
-      logger.error(`[HFT Worker] Critical cycle error:`, err);
+      logger.error({ err }, `[HFT Worker] Critical cycle error`);
+    } finally {
+      cycleInProgress = false;
     }
   }, POLLING_INTERVAL_MS);
 }

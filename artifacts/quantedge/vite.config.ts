@@ -57,8 +57,9 @@ export default defineConfig({
         target: "http://localhost:3000",
         changeOrigin: true,
       },
+      // Read-only ML charts go through the API server, which checks the login and adds the ML key.
       "/ml": {
-        target: "http://localhost:5000",
+        target: "http://localhost:3000",
         changeOrigin: true,
       },
     },

@@ -4,17 +4,16 @@ import { db, signalsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { ExplainSignalParams } from "@workspace/api-zod";
 import { generateExplanation } from "../lib/explainability.js";
+import { mlFetch } from "../lib/mlClient.js";
 
 const router = Router();
 
 router.get("/signals", requireAuth, async (req, res): Promise<void> => {
   try {
-    const mlUrl = process.env.ML_SERVICE_URL || "http://localhost:5000";
-    const symbols = req.query.symbols as string;
-    const url = symbols ? `${mlUrl}/ml/signals?symbols=${symbols}` : `${mlUrl}/ml/signals`;
-    const mlRes = await fetch(url);
+    const symbols = typeof req.query.symbols === "string" ? req.query.symbols : "";
+    const mlRes = await mlFetch(symbols ? `/ml/signals?symbols=${encodeURIComponent(symbols)}` : `/ml/signals`);
     if (mlRes.ok) {
-      const mlData = await mlRes.json();
+      const mlData = (await mlRes.json()) as any[];
       // Map to expected UI format
       const formatted = mlData.map((s: any, i: number) => ({
         id: i + 1,
