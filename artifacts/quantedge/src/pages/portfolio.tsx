@@ -133,7 +133,7 @@ function generateMockNewPortfolio(numStocks: number, method: string): NewPortfol
     { symbol: "NESTLEIND", company: "Nestle India Ltd", sector: "FMCG" },
     { symbol: "POWERGRID", company: "Power Grid Corporation of India Ltd", sector: "Power" },
     { symbol: "NTPC", company: "NTPC Ltd", sector: "Power" },
-    { symbol: "TATAMOTORS", company: "Tata Motors Ltd", sector: "Auto" },
+    { symbol: "TMPV", company: "Tata Motors Passenger Vehicles", sector: "Auto" },
     { symbol: "JSWSTEEL", company: "JSW Steel Ltd", sector: "Metals" },
     { symbol: "TECHM", company: "Tech Mahindra Ltd", sector: "IT" },
     { symbol: "ADANIENT", company: "Adani Enterprises Ltd", sector: "Diversified" },
