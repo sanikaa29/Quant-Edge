@@ -25,12 +25,10 @@ def on_message(ws, message):
         log.error(f"Error parsing WS message: {e}")
 
 def on_error(ws, error):
-    log.error(f"WebSocket Error: {error}")
+    log.warning(f"Market data WebSocket error: {error}")
 
 def on_close(ws, close_status_code, close_msg):
-    log.info("WebSocket connection closed. Reconnecting in 5s...")
-    time.sleep(5)
-    start_websocket_client_thread()
+    log.info("Market data WebSocket closed")
 
 def on_open(ws):
     log.info("Connected to Node.js Market Data WebSocket Feed")
@@ -46,12 +44,18 @@ def run_ws():
     elif ws_url.startswith("http://"):
         ws_url = ws_url.replace("http://", "ws://")
 
-    ws = websocket.WebSocketApp(ws_url,
-                              on_open=on_open,
-                              on_message=on_message,
-                              on_error=on_error,
-                              on_close=on_close)
-    ws.run_forever()
+    # One loop with back-off instead of spawning a new thread on every disconnect.
+    delay = 5
+    while True:
+        ws = websocket.WebSocketApp(ws_url, on_open=on_open, on_message=on_message,
+                                    on_error=on_error, on_close=on_close)
+        started = time.time()
+        ws.run_forever()
+        if time.time() - started > 60:
+            delay = 5          # the connection was healthy for a while: reconnect quickly
+        time.sleep(delay)
+        delay = min(delay * 2, 300)
+
 
 def start_websocket_client_thread():
     """Starts the WebSocket client in a background daemon thread."""

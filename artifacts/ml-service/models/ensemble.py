@@ -1,122 +1,91 @@
 """
-Ensemble forecast: weighted combination of ARIMA, XGBoost, and Neural Net.
-Weights are proportional to each model's directional accuracy.
-Blends Predicted Returns into a single unified forecast trajectory.
+Ensemble of ARIMA, XGBoost and LSTM next-day return forecasts.
+
+Weights: half equal-weight, half proportional to each model's out-of-sample
+skill (directional accuracy above 50%). A model with no measurable skill keeps
+a share of the equal part instead of dropping to zero, and when no model beats
+a coin flip the weights are simply equal.
+
+Forecast path: the blended next-day return, then ARIMA's multi-step drift for
+later days. The band is +/- 1.96 x daily volatility x sqrt(days), from the
+stock's realized volatility.
 """
 import numpy as np
 
-def combine(arima: dict, xgb: dict, nn: dict, current_price: float) -> dict:
-    """Combine three model outputs into a single ensemble forecast."""
+from models.metrics import FLAT_THRESHOLD, direction_of
+
+NAMES = ["ARIMA", "XGBoost", "NeuralNet"]
+
+
+def _weights(models: list[dict]) -> np.ndarray:
+    das = np.array([m.get("directionalAccuracy", 0.5) or 0.5 for m in models], dtype=float)
+    usable = np.array([m.get("error") is None for m in models], dtype=float)
+    if usable.sum() == 0:
+        return np.ones(len(models)) / len(models)
+    equal = usable / usable.sum()
+    skill = np.clip(das - 0.5, 0, None) * usable
+    if skill.sum() == 0:
+        return equal
+    return 0.5 * equal + 0.5 * skill / skill.sum()
+
+
+def combine(arima: dict, xgb: dict, nn: dict, current_price: float,
+            daily_vol: float = 0.015, steps: int = 30) -> dict:
     models = [arima, xgb, nn]
+    w = _weights(models)
 
-    # Handle errors gracefully
-    for m in models:
-        if "metrics" not in m:
-            m["metrics"] = {"rmse": 0, "mae": 0, "directionalAccuracy": m.get("directionalAccuracy", 0.5)}
+    returns = np.array([float(m.get("predicted_return") or 0.0) for m in models])
+    blended = float(np.dot(w, returns))
+    direction = direction_of(blended)
 
-    # Weight by directional accuracy (normalized)
-    das = np.array([m["metrics"].get("directionalAccuracy", 0.5) for m in models], dtype=float)
+    # Agreement: share of usable models pointing the same way as the ensemble.
+    usable = [m for m in models if m.get("error") is None]
+    agree = sum(1 for m in usable if m.get("direction") == direction)
+    model_agreement = int(round(100 * agree / len(usable))) if usable else 0
 
-    # Softmax-style weighting
-    das_shifted = das - das.min() + 1e-6
-    weights = das_shifted / das_shifted.sum()
+    confidence = float(np.dot(w, [m.get("confidence", 50.0) for m in models]))
+    if usable and agree == len(usable) and direction != "HOLD":
+        confidence += 3.0
+    confidence = round(min(95.0, max(50.0, confidence)), 2)
 
-    # Get expected returns
-    ret_arima = float(arima.get("predicted_return", 0.0))
-    ret_xgb   = float(xgb.get("predicted_return", 0.0))
-    ret_nn    = float(nn.get("predicted_return", 0.0))
+    # Path: day 1 from the blend, later days follow ARIMA's day-to-day drift.
+    arima_pts = arima.get("forecastPoints") or []
+    path = [current_price * (1 + blended)]
+    for k in range(1, steps):
+        if k < len(arima_pts) and arima_pts[k - 1]["value"]:
+            step = arima_pts[k]["value"] / arima_pts[k - 1]["value"]
+        else:
+            step = 1.0
+        path.append(path[-1] * step)
 
-    # Blended Expected Daily Return
-    blended_return = (ret_arima * weights[0]) + (ret_xgb * weights[1]) + (ret_nn * weights[2])
+    vol = max(float(daily_vol), 1e-4)
+    points = []
+    for k, value in enumerate(path, 1):
+        band = float(1.96 * vol * np.sqrt(k))
+        points.append({"day": k, "value": round(value, 2),
+                       "lower": round(value * (1 - band), 2),
+                       "upper": round(value * (1 + band), 2)})
 
-    # Directional vote
-    directions = [m.get("direction", "HOLD") for m in models]
-    up_votes   = sum(1 for d in directions if d == "UP")
-    down_votes = sum(1 for d in directions if d == "DOWN")
-    hold_votes = sum(1 for d in directions if d == "HOLD")
-
-    # If ensemble return is clearly up/down, let that override a tie
-    if blended_return > 0.001:
-        direction = "UP"
-    elif blended_return < -0.001:
-        direction = "DOWN"
-    else:
-        direction = "HOLD"
-
-    # Confidence calculation based on model agreement and D.A.
-    def weighted_val(key_func):
-        vals = np.array([key_func(m) for m in models], dtype=float)
-        return float(np.dot(weights, vals))
-
-    conf_avg = weighted_val(lambda m: m.get("confidence", 50.0))
-    all_agree = len(set(directions)) == 1
-    confidence = min(96.0, conf_avg + (5.0 if all_agree else 0.0))
-
-    # Agreement score
-    max_votes = max(up_votes, down_votes, hold_votes)
-    model_agreement = int(round(max_votes / len(models) * 100))
-
-    # Synthesize forecast points (30 days) using the blended expected return and random walk
-    # Since only ARIMA gives full paths now, we construct the ensemble path linearly + noise
-    steps = 30
-    ensemble_points = []
-    current = float(current_price)
-    
-    # Simple drift = blended_return. Add some noise proportional to historical rmse
-    base_rmse = weighted_val(lambda m: m["metrics"].get("rmse", 0)) / (current + 1e-9)
-    daily_vol = max(0.01, base_rmse) # At least 1% daily vol
-
-    np.random.seed(42) # For reproducible frontend charts
-    path = [current]
-    low_path = [current]
-    high_path = [current]
-
-    for i in range(1, steps + 1):
-        # Drift
-        drift = path[-1] * blended_return
-        
-        # Add slight mean-reverting noise
-        noise = np.random.normal(0, daily_vol) * path[-1]
-        next_val = path[-1] + drift + noise
-        
-        path.append(next_val)
-        low_path.append(next_val * (1 - daily_vol * 1.5))
-        high_path.append(next_val * (1 + daily_vol * 1.5))
-        
-        ensemble_points.append({
-            "day": i,
-            "value": round(next_val, 2),
-            "lower": round(low_path[-1], 2),
-            "upper": round(high_path[-1], 2)
-        })
-
-    next_day = path[1]
-    next_week = path[min(5, steps)]
-    next_month = path[-1]
-
-    # Average metrics
-    rmse_avg = weighted_val(lambda m: m["metrics"].get("rmse", 0.0))
-    mae_avg  = weighted_val(lambda m: m["metrics"].get("mae", 0.0))
-    da_avg   = weighted_val(lambda m: m["metrics"].get("directionalAccuracy", 0.5))
+    def wavg(key):
+        vals = [(wi, m.get(key)) for wi, m in zip(w, models) if m.get(key) is not None]
+        total = sum(wi for wi, _ in vals)
+        return round(sum(wi * v for wi, v in vals) / total, 4) if total else None
 
     return {
         "model": "Ensemble",
-        "description": "Blended forecast combining Log-ARIMA, PyTorch LSTM, and XGBoost Expected Returns.",
-        "weights": {
-            "ARIMA":      round(float(weights[0]), 4),
-            "XGBoost":    round(float(weights[1]), 4),
-            "NeuralNet":  round(float(weights[2]), 4),
-        },
-        "nextDay":   round(next_day, 2),
-        "nextWeek":  round(next_week, 2),
-        "nextMonth": round(next_month, 2),
-        "predicted_return": round(blended_return, 4),
+        "description": "Accuracy-weighted blend of ARIMA, XGBoost and LSTM next-day return forecasts.",
+        "weights": {name: round(float(x), 4) for name, x in zip(NAMES, w)},
+        "nextDay": round(path[0], 2),
+        "nextWeek": round(path[min(4, steps - 1)], 2),
+        "nextMonth": round(path[-1], 2),
+        "predicted_return": round(blended, 6),
         "direction": direction,
-        "confidence": round(confidence, 2),
-        "rmse": round(rmse_avg, 4),
-        "mae":  round(mae_avg, 4),
-        "mape": 0.0,
-        "directionalAccuracy": round(da_avg, 2),
+        "confidence": confidence,
+        "rmse": wavg("rmse"),
+        "mae": wavg("mae"),
+        "mape": None,
+        "directionalAccuracy": wavg("directionalAccuracy"),
         "modelAgreement": model_agreement,
-        "forecastPoints": ensemble_points
+        "forecastPoints": points,
+        "flatThreshold": FLAT_THRESHOLD,
     }

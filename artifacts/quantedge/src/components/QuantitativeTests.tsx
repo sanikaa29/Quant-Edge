@@ -6,6 +6,11 @@ import { Activity, ShieldAlert, BarChart, AlertTriangle } from "lucide-react";
 
 const BASE = (import.meta.env.BASE_URL ?? "/").replace(/\/$/, "");
 
+function authHeaders(): Record<string, string> {
+  const token = localStorage.getItem("quantedge_token");
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 export function QuantitativeTests({ symbol }: { symbol: string }) {
   const [mcData, setMcData] = useState<any>(null);
   const [stressData, setStressData] = useState<any>(null);
@@ -16,8 +21,8 @@ export function QuantitativeTests({ symbol }: { symbol: string }) {
     setLoading(true);
 
     Promise.all([
-      fetch(`${BASE}/ml/simulate/${symbol}`).then(r => r.ok ? r.json() : null).catch(() => null),
-      fetch(`${BASE}/ml/stress-test/${symbol}`).then(r => r.ok ? r.json() : null).catch(() => null)
+      fetch(`${BASE}/ml/simulate/${symbol}`, { headers: authHeaders() }).then(r => r.ok ? r.json() : null).catch(() => null),
+      fetch(`${BASE}/ml/stress-test/${symbol}`, { headers: authHeaders() }).then(r => r.ok ? r.json() : null).catch(() => null)
     ]).then(([mc, stress]) => {
       if (!mounted) return;
       if (mc && !mc.error) setMcData(mc);

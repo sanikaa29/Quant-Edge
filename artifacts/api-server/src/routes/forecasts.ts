@@ -2,6 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../middlewares/requireAuth.js";
 import { getCurrentPrice, generateForecasts } from "../lib/marketData.js";
 import { GetForecastsParams, RunForecastParams } from "@workspace/api-zod";
+import { mlFetch } from "../lib/mlClient.js";
 
 const router = Router();
 
@@ -21,20 +22,16 @@ router.post("/forecasts/:symbol/run", requireAuth, async (req, res): Promise<voi
 
 router.get("/forecasts/analytics/comparison", requireAuth, async (_req, res): Promise<void> => {
   try {
-    const mlUrl = process.env.ML_SERVICE_URL || "http://localhost:5000";
-    const r = await fetch(`${mlUrl}/ml/model-performance`);
-    const data = await r.json();
+    const r = await mlFetch(`/ml/model-performance`);
+    const data = (await r.json()) as any;
     res.json({
       stocks: data.evaluatedOn || ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK"],
       bestModel: data.models?.[0]?.model || "Ensemble",
       metrics: data.models?.map((m: any) => ({
-        model: m.model.replace("Neural Net (MLP)", "LSTM"),
-        avgRmse: m.avgRmse,
+        model: m.model,
+        avgRmse: m.avgRmse,          // error of the predicted daily return, percentage points
         avgMae: m.avgMae,
-        avgMape: m.avgMape,
-        avgR2: Math.round((m.avgDirectionalAccuracy / 100) * 100) / 100, // approximation since R2 isn't returned
-        avgDirectionalAccuracy: m.avgDirectionalAccuracy,
-        winRate: Math.round(m.avgDirectionalAccuracy * 0.95 * 10) / 10,
+        avgDirectionalAccuracy: Math.round(m.avgDirectionalAccuracy * 1000) / 10,   // fraction → %
       })) || [],
     });
   } catch (err) {

@@ -38,6 +38,9 @@ async function fetchDetail(id: number) {
     monthlyReturns: { year: number; month: number; return: number }[];
     modelComparison: { model: string; cagr: number; sharpe: number; maxDD: number; selected: boolean }[];
     portfolioWeights: { symbol: string; weight: number; allocation: number }[];
+    benchmarkName?: string;
+    dataSource?: string;
+    notes?: string[];
   }>;
 }
 
@@ -155,15 +158,21 @@ function DetailPanel({ id }: { id: number }) {
 
   return (
     <div className="space-y-6 pt-4">
+      {(data.notes?.length || data.benchmarkName) && (
+        <div className="text-xs text-muted-foreground space-y-1">
+          {data.benchmarkName && <p>Benchmark: {data.benchmarkName}. Walk-forward test with monthly rebalancing and 0.1% transaction costs.</p>}
+          {data.notes?.map((n) => <p key={n} className="text-amber-400">{n}</p>)}
+        </div>
+      )}
       {/* Summary metrics */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
         {[
           { label: "Total Return", value: pct(metrics?.totalReturn || 0), positive: (metrics?.totalReturn || 0) > 0 },
-          { label: "CAGR", value: pct(metrics?.cagr || 0), positive: true },
+          { label: "CAGR", value: pct(metrics?.cagr || 0), positive: (metrics?.cagr || 0) > 0 },
           { label: "Sharpe", value: (metrics?.sharpeRatio || 0).toFixed(2), positive: (metrics?.sharpeRatio || 0) > 1 },
           { label: "Sortino", value: (metrics?.sortinoRatio || 0).toFixed(2), positive: (metrics?.sortinoRatio || 0) > 1 },
           { label: "Max Drawdown", value: pct(metrics?.maxDrawdown || 0), positive: false },
-          { label: "Alpha", value: pct(metrics?.alpha || 0), positive: true },
+          { label: "Alpha", value: pct(metrics?.alpha || 0), positive: (metrics?.alpha || 0) > 0 },
           { label: "Beta", value: (metrics?.beta || 0).toFixed(2), positive: undefined },
           { label: "Win Rate", value: `${metrics?.winRate || 0}%`, positive: (metrics?.winRate || 0) > 55 },
           { label: "Profit Factor", value: (metrics?.profitFactor || 0).toFixed(2), positive: (metrics?.profitFactor || 0) > 1.5 },
@@ -333,7 +342,7 @@ function DetailPanel({ id }: { id: number }) {
                         {m.selected && <Badge variant="outline" className="text-[10px] py-0 px-1 border-yellow-500/40 text-yellow-400">selected</Badge>}
                       </div>
                     </td>
-                    <td className={`text-right py-2 ${m.cagr > 0 ? "text-emerald-400" : "text-red-400"}`}>+{m.cagr}%</td>
+                    <td className={`text-right py-2 ${m.cagr > 0 ? "text-emerald-400" : "text-red-400"}`}>{m.cagr > 0 ? "+" : ""}{m.cagr}%</td>
                     <td className="text-right py-2 text-foreground">{m.sharpe}</td>
                     <td className="text-right py-2 text-red-400">{m.maxDD}%</td>
                   </tr>

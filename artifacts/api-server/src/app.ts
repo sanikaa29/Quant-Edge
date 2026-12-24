@@ -3,6 +3,8 @@ import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
+import { requireAuth } from "./middlewares/requireAuth.js";
+import { mlFetch } from "./lib/mlClient.js";
 
 const app: Express = express();
 
@@ -29,27 +31,26 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-app.use("/ml", async (req, res) => {
-  const mlUrl = process.env.ML_SERVICE_URL || "http://localhost:5000";
+// The browser only needs two read-only ML endpoints; everything else goes through /api routes.
+const ML_PROXY_ALLOWED = [/^\/simulate\/[A-Za-z0-9&-]+$/, /^\/stress-test\/[A-Za-z0-9&-]+$/];
+
+app.use("/ml", requireAuth, async (req, res) => {
+  const path = req.path;
+  if (req.method !== "GET" || !ML_PROXY_ALLOWED.some((re) => re.test(path))) {
+    res.status(404).json({ error: "Not found" });
+    return;
+  }
   try {
-    const pyRes = await fetch(`${mlUrl}/ml${req.url}`, {
-      method: req.method,
-      headers: { "Content-Type": "application/json" },
-      body: req.method === "POST" || req.method === "PUT" ? JSON.stringify(req.body) : undefined
-    });
-    
-    // Attempt to parse JSON; fallback to text if necessary
+    const pyRes = await mlFetch(`/ml${req.url}`);
     const contentType = pyRes.headers.get("content-type");
     if (contentType && contentType.includes("application/json")) {
-      const data = await pyRes.json();
-      res.status(pyRes.status).json(data);
+      res.status(pyRes.status).json(await pyRes.json());
     } else {
-      const text = await pyRes.text();
-      res.status(pyRes.status).send(text);
+      res.status(pyRes.status).send(await pyRes.text());
     }
-  } catch(e) {
+  } catch (e) {
     logger.error({ error: e, url: req.url }, "ML Proxy Failed");
-    res.status(500).json({ error: "ML Proxy Failed" });
+    res.status(502).json({ error: "ML service unavailable" });
   }
 });
 

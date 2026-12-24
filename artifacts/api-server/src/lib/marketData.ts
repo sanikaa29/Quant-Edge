@@ -1,4 +1,7 @@
-// Simulated market data engine — replace with Upstox API when credentials are added
+// Market data for the API server.
+// Prices come from the ICICI Breeze live feed when connected; otherwise from the ML service's
+// latest daily close (Yahoo Finance, or its labelled simulated fallback) via syncQuotesFromML(),
+// so trades, P&L and forecasts all use the same price.
 
 const NIFTY_STOCKS: Record<string, { company: string; sector: string; industry: string; basePrice: number }> = {
   "RELIANCE": { company: "Reliance Industries", sector: "Energy", industry: "Oil & Gas", basePrice: 2850 },
@@ -53,7 +56,34 @@ const NIFTY_STOCKS: Record<string, { company: string; sector: string; industry: 
   "TRENT": { company: "Trent", sector: "Consumer", industry: "Retail", basePrice: 5800 },
 };
 
-import { currentPrices, openPrices, currentVolumes } from "./iciciWebsocket.js";
+import { currentPrices, openPrices, currentVolumes, marketEventBus, getBreezeInstance } from "./iciciWebsocket.js";
+import { mlFetch, ML_SERVICE_URL } from "./mlClient.js";
+
+let quoteSource: "icici" | "yahoo" | "simulated" | "reference" = "reference";
+export function getQuoteSource() {
+  return getBreezeInstance() ? "icici" : quoteSource;
+}
+
+/** Fill prices from the ML service's latest daily data when the live ICICI feed isn't connected. */
+export async function syncQuotesFromML(): Promise<void> {
+  if (getBreezeInstance()) return;   // live ticks take priority
+  try {
+    const res = await mlFetch("/ml/quotes");
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const quotes = (await res.json()) as Record<string, { price: number; prevClose: number; source: string }>;
+    let sources = new Set<string>();
+    for (const [symbol, q] of Object.entries(quotes)) {
+      if (!(q.price > 0)) continue;
+      currentPrices.set(symbol, q.price);
+      openPrices.set(symbol, q.prevClose > 0 ? q.prevClose : q.price);
+      sources.add(q.source);
+      marketEventBus.emit("price_update", { symbol, price: q.price, timestamp: Date.now() });
+    }
+    if (sources.size) quoteSource = sources.has("simulated") ? "simulated" : "yahoo";
+  } catch (err: any) {
+    console.error(`Quote sync from ML service failed: ${err.message}`);
+  }
+}
 
 export function getCurrentPrice(symbol: string): number {
   if (currentPrices && currentPrices.has(symbol)) {
@@ -78,6 +108,10 @@ export function getDayVolume(symbol: string): number {
 
 export function getStockInfo(symbol: string) {
   return NIFTY_STOCKS[symbol] ?? { company: symbol, sector: "Unknown", industry: "Unknown", basePrice: 1000 };
+}
+
+export function isKnownSymbol(symbol: string): boolean {
+  return Object.prototype.hasOwnProperty.call(NIFTY_STOCKS, symbol);
 }
 
 export function getAllSymbols(): string[] {
@@ -267,16 +301,15 @@ export function getMarketRegime() {
 }
 
 export async function generateForecasts(symbol: string, currentPrice: number): Promise<any> {
-  const mlServiceUrl = process.env.ML_SERVICE_URL || "http://127.0.0.1:5001";
   try {
-    const res = await fetch(`${mlServiceUrl}/ml/forecast/${symbol}`);
+    const res = await mlFetch(`/ml/forecast/${encodeURIComponent(symbol)}`);
     if (res.ok) {
       return await res.json();
     } else {
       throw new Error(`ML service returned status ${res.status}`);
     }
   } catch (e: any) {
-    console.error(`Failed to fetch from ML service at ${mlServiceUrl}:`, e.message);
+    console.error(`Failed to fetch from ML service at ${ML_SERVICE_URL}:`, e.message);
     throw new Error(`ML Service Unreachable. Please ensure the Python ML service is running and ML_SERVICE_URL is set.`);
   }
 }

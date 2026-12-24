@@ -116,11 +116,9 @@ export default function Analytics() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Model</TableHead>
-                    <TableHead>RMSE</TableHead>
-                    <TableHead>MAE</TableHead>
-                    <TableHead>R²</TableHead>
-                    <TableHead>Dir. Accuracy</TableHead>
-                    <TableHead>Win Rate</TableHead>
+                    <TableHead>RMSE (daily return, %)</TableHead>
+                    <TableHead>MAE (daily return, %)</TableHead>
+                    <TableHead>Dir. Accuracy (test period)</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -129,9 +127,7 @@ export default function Analytics() {
                       <TableCell className="font-bold">{m.model}</TableCell>
                       <TableCell>{m.avgRmse.toFixed(4)}</TableCell>
                       <TableCell>{m.avgMae.toFixed(4)}</TableCell>
-                      <TableCell>{m.avgR2.toFixed(4)}</TableCell>
                       <TableCell>{formatPercentage(m.avgDirectionalAccuracy)}</TableCell>
-                      <TableCell>{formatPercentage(m.winRate)}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

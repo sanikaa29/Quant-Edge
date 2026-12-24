@@ -22,11 +22,6 @@ from scipy.cluster.hierarchy import linkage, leaves_list
 from scipy.spatial.distance import squareform
 
 from models.data import get_ohlcv, list_symbols, get_stock_info
-from models.arima_model import forecast as arima_forecast
-from models.xgboost_model import forecast as xgb_forecast
-from models.neural_model import forecast as nn_forecast
-from models import ensemble as ens_module
-from models.regime import detect_regime
 
 warnings.filterwarnings("ignore")
 log = logging.getLogger(__name__)
@@ -131,7 +126,8 @@ def markowitz_optimize(symbols: list[str], returns_df: pd.DataFrame,
     constraints = [
         {"type": "eq", "fun": lambda w: np.sum(w) - 1.0},  # weights sum to 1
     ]
-    bounds = [(MIN_WEIGHT, MAX_WEIGHT) for _ in range(n)]
+    max_w = max(MAX_WEIGHT, min(1.0, 2.0 / n))   # the 30% cap is too tight (or infeasible) for small baskets
+    bounds = [(MIN_WEIGHT, max_w) for _ in range(n)]
 
     # Initial guess: equal weight
     w0 = np.ones(n) / n
@@ -178,7 +174,7 @@ def markowitz_optimize(symbols: list[str], returns_df: pd.DataFrame,
         f"by allocating across {active_count} stocks. "
         f"Expected annual return is {exp_ret * 100:.1f}% with {exp_vol * 100:.1f}% volatility. "
         f"Risk-free rate assumed at {risk_free_rate * 100:.1f}%. "
-        f"Maximum single-stock weight capped at {MAX_WEIGHT * 100:.0f}% to limit concentration risk."
+        f"Maximum single-stock weight capped at {max_w * 100:.0f}% to limit concentration risk."
     )
 
     return {
@@ -431,33 +427,29 @@ def rank_stocks(symbols: Optional[list[str]] = None) -> list[dict]:
 
     rankings: list[dict] = []
 
+    from models.pipeline import forecast_symbol
+
     for sym in symbols:
         try:
-            df = get_ohlcv(sym, days=252)
-            current = float(df["close"].iloc[-1])
-            info = get_stock_info(sym)
-
-            arima = arima_forecast(df, steps=30)
-            xgb = xgb_forecast(df, steps=30)
-            nn = nn_forecast(df, steps=30)
-            ens = ens_module.combine(arima, xgb, nn, current)
-            regime = detect_regime(df)
-
+            fc = forecast_symbol(sym)
+            ens = fc["ensemble"]
+            current = fc["currentPrice"]
             forecast_return = (ens["nextWeek"] - current) / current
 
             rankings.append({
                 "symbol": sym,
-                "company": info.get("company", sym),
-                "sector": info.get("sector", "Unknown"),
+                "company": fc["company"],
+                "sector": fc["sector"],
                 "confidence": ens["confidence"],
                 "direction": ens["direction"],
                 "forecastReturn": round(forecast_return * 100, 4),
-                "regime": regime["regime"],
+                "regime": fc["regime"]["regime"],
                 "currentPrice": round(current, 2),
                 "nextDay": ens["nextDay"],
                 "nextWeek": ens["nextWeek"],
                 "nextMonth": ens["nextMonth"],
                 "modelAgreement": ens["modelAgreement"],
+                "dataSource": fc["dataSource"],
             })
         except Exception as exc:
             log.warning("ranking error for %s: %s", sym, exc)

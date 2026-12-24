@@ -2,7 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../middlewares/requireAuth.js";
 import { db, ordersTable, portfoliosTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
-import { PlaceOrderBody, GetOrdersQueryParams } from "@workspace/api-zod";
+import { GetOrdersQueryParams } from "@workspace/api-zod";
 import type { Request } from "express";
 
 const router = Router();
@@ -25,30 +25,10 @@ router.get("/orders", requireAuth, async (req, res): Promise<void> => {
   })));
 });
 
-router.post("/orders", requireAuth, async (req, res): Promise<void> => {
-  const userId = (req as AuthReq).userId;
-  const parsed = PlaceOrderBody.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
-  const [portfolio] = await db.select().from(portfoliosTable).where(eq(portfoliosTable.userId, userId));
-  if (!portfolio) { res.status(404).json({ error: "Portfolio not found" }); return; }
-
-  const [order] = await db.insert(ordersTable).values({
-    portfolioId: portfolio.id,
-    symbol: parsed.data.symbol,
-    company: parsed.data.symbol,
-    side: parsed.data.side,
-    quantity: parsed.data.quantity,
-    price: String(parsed.data.price),
-    status: "executed",
-    signalSource: parsed.data.signalSource,
-    executedAt: new Date(),
-  }).returning();
-
-  res.status(201).json({
-    id: order.id, symbol: order.symbol, company: order.company, side: order.side,
-    quantity: order.quantity, price: Number(order.price), status: order.status,
-    signalSource: order.signalSource, executedAt: order.executedAt, createdAt: order.createdAt,
-  });
+// Orders are created by real trades (/portfolio/buy, /portfolio/sell) and by the auto-trader.
+// Recording an "executed" order directly would bypass cash checks and server-side pricing.
+router.post("/orders", requireAuth, (_req, res): void => {
+  res.status(405).json({ error: "Place trades with POST /api/portfolio/buy or /api/portfolio/sell." });
 });
 
 export default router;
