@@ -85,7 +85,7 @@ SIM_DAYS = 1300     # fixed simulated length, so every window comes from the sam
 
 _cache: dict[str, tuple[float, pd.DataFrame]] = {}
 _lock = threading.Lock()
-_yahoo_failed_until = 0.0   # back off after a network failure instead of retrying per symbol
+_yahoo_failed_until: dict[str, float] = {}  # Retry each ticker independently.
 
 
 MARKET_INDEX = "^NSEI"   # NIFTY 50
@@ -116,7 +116,6 @@ def _disk_path(symbol: str) -> str:
 
 def _load_yahoo(symbol: str):
     """Fetch about five years of daily history, using the in-memory and disk caches."""
-    global _yahoo_failed_until
     key = _clean_symbol(symbol)
     now = time.time()
 
@@ -132,8 +131,10 @@ def _load_yahoo(symbol: str):
             _cache[key] = (now, df)
         return df
 
-    if now < _yahoo_failed_until:
-        return None
+    with _lock:
+        if now < _yahoo_failed_until.get(key, 0.0):
+            return None
+        _yahoo_failed_until.pop(key, None)
 
     try:
         import yfinance as yf
@@ -152,7 +153,8 @@ def _load_yahoo(symbol: str):
         # Fall back to a stale disk copy if there is one; it is still real data.
         if os.path.exists(path):
             return pd.read_csv(path, index_col="date", parse_dates=True)
-        _yahoo_failed_until = now + 300
+        with _lock:
+            _yahoo_failed_until[key] = now + 300
         return None
 
 
