@@ -24,14 +24,14 @@ class YahooFallbackTest(unittest.TestCase):
             patch.object(data, "time") as clock,
         ):
             clock.time.return_value = 1000
-            self.assertEqual(data.get_ohlcv("TATAMOTORS").attrs["source"], "simulated")
+            self.assertEqual(data.get_ohlcv("TMPV").attrs["source"], "simulated")
             self.assertEqual(data.get_ohlcv("ULTRACEMCO").attrs["source"], "yahoo")
             clock.time.return_value = 1299
-            self.assertEqual(data.get_ohlcv("TATAMOTORS.NS").attrs["source"], "simulated")
+            self.assertEqual(data.get_ohlcv("TMPV.NS").attrs["source"], "simulated")
             self.assertEqual(yahoo.download.call_count, 2)
             clock.time.return_value = 1300
-            self.assertEqual(data.get_ohlcv("TATAMOTORS").attrs["source"], "yahoo")
+            self.assertEqual(data.get_ohlcv("TMPV").attrs["source"], "yahoo")
             self.assertEqual(
                 [call.args[0] for call in yahoo.download.call_args_list],
-                ["TATAMOTORS.NS", "ULTRACEMCO.NS", "TATAMOTORS.NS"],
+                ["TMPV.NS", "ULTRACEMCO.NS", "TMPV.NS"],
             )

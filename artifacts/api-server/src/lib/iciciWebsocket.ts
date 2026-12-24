@@ -51,7 +51,7 @@ export const SYMBOL_TO_ICICI: Record<string, string> = {
   "SBILIFE": "SBILIF",
   "SBIN": "STABAN",
   "TATACONSUM": "TATGLO",
-  "TATAMOTORS": "TATMOT",
+  "TMPV": "TATMOT",   // ICICI stock code of the former TATAMOTORS listing
   "TATASTEEL": "TATSTE",
   "TECHM": "TECMAH",
   "SHRIRAMFIN": "SHRTRA",

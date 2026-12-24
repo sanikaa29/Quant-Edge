@@ -49,7 +49,8 @@ const NIFTY_STOCKS: Record<string, { company: string; sector: string; industry: 
   "SBILIFE": { company: "SBI Life", sector: "Financials", industry: "Insurance", basePrice: 1650 },
   "SBIN": { company: "State Bank of India", sector: "Financials", industry: "Banking", basePrice: 820 },
   "TATACONSUM": { company: "Tata Consumer", sector: "Consumer", industry: "FMCG", basePrice: 1150 },
-  "TATAMOTORS": { company: "Tata Motors", sector: "Auto", industry: "Automobiles", basePrice: 980 },
+  // Renamed from TATAMOTORS on 24 Oct 2025 after the commercial-vehicle demerger.
+  "TMPV": { company: "Tata Motors Passenger Vehicles", sector: "Auto", industry: "Automobiles", basePrice: 400 },
   "TATASTEEL": { company: "Tata Steel", sector: "Materials", industry: "Steel", basePrice: 160 },
   "TECHM": { company: "Tech Mahindra", sector: "Technology", industry: "IT Services", basePrice: 1560 },
   "SHRIRAMFIN": { company: "Shriram Finance", sector: "Financials", industry: "NBFC", basePrice: 2700 },
@@ -85,7 +86,15 @@ export async function syncQuotesFromML(): Promise<void> {
   }
 }
 
+// Old NSE symbols that still resolve to their new listing (e.g. holdings saved before a rename).
+const RENAMED_SYMBOLS: Record<string, string> = { TATAMOTORS: "TMPV" };
+
+export function canonicalSymbol(symbol: string): string {
+  return RENAMED_SYMBOLS[symbol] ?? symbol;
+}
+
 export function getCurrentPrice(symbol: string): number {
+  symbol = canonicalSymbol(symbol);
   if (currentPrices && currentPrices.has(symbol)) {
     return currentPrices.get(symbol)!;
   }
@@ -93,6 +102,7 @@ export function getCurrentPrice(symbol: string): number {
 }
 
 export function getDayOpenPrice(symbol: string): number {
+  symbol = canonicalSymbol(symbol);
   if (openPrices && openPrices.has(symbol)) {
     return openPrices.get(symbol)!;
   }
@@ -100,6 +110,7 @@ export function getDayOpenPrice(symbol: string): number {
 }
 
 export function getDayVolume(symbol: string): number {
+  symbol = canonicalSymbol(symbol);
   if (currentVolumes && currentVolumes.has(symbol)) {
     return currentVolumes.get(symbol)!;
   }
@@ -107,11 +118,11 @@ export function getDayVolume(symbol: string): number {
 }
 
 export function getStockInfo(symbol: string) {
-  return NIFTY_STOCKS[symbol] ?? { company: symbol, sector: "Unknown", industry: "Unknown", basePrice: 1000 };
+  return NIFTY_STOCKS[canonicalSymbol(symbol)] ?? { company: symbol, sector: "Unknown", industry: "Unknown", basePrice: 1000 };
 }
 
 export function isKnownSymbol(symbol: string): boolean {
-  return Object.prototype.hasOwnProperty.call(NIFTY_STOCKS, symbol);
+  return Object.prototype.hasOwnProperty.call(NIFTY_STOCKS, canonicalSymbol(symbol));
 }
 
 export function getAllSymbols(): string[] {

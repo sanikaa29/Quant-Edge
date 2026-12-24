@@ -65,7 +65,7 @@ def _check_service_key():
     return None
 
 # ── Models (lazy-imported to speed startup) ──────────────────────────────────
-from models.data        import get_ohlcv, get_market_index, list_symbols
+from models.data        import get_ohlcv, get_market_index, list_symbols, canonical_symbol
 from models.pipeline    import forecast_symbol as pipeline_forecast
 from models.regime        import detect_regime
 from models.optimization  import optimize_portfolio, rank_stocks, build_portfolio
@@ -146,7 +146,7 @@ KNOWN_SYMBOLS = set(list_symbols())
 
 @app.route("/ml/forecast/<symbol>")
 def forecast_symbol(symbol: str):
-    symbol = symbol.upper().strip().replace(".NS", "")
+    symbol = canonical_symbol(symbol.strip())
     if symbol not in KNOWN_SYMBOLS:
         return jsonify({"error": f"Unknown symbol: {symbol}"}), 404
     try:
@@ -164,7 +164,7 @@ def forecast_batch():
         return jsonify({"error": "symbols list required"}), 400
 
     results = {}
-    for symbol in [s for s in symbols if s.replace(".NS", "") in KNOWN_SYMBOLS][:10]:  # cap at 10
+    for symbol in [s for s in symbols if canonical_symbol(s) in KNOWN_SYMBOLS][:10]:  # cap at 10
         try:
             results[symbol] = _run_forecast(symbol)
         except Exception as e:
@@ -233,7 +233,7 @@ def signals():
     Defaults to top 10 NIFTY stocks.
     """
     raw     = request.args.get("symbols", "")
-    symbols = [s.upper().strip().replace(".NS", "") for s in raw.split(",") if s.strip()]
+    symbols = [canonical_symbol(s.strip()) for s in raw.split(",") if s.strip()]
     symbols = [s for s in symbols if s in KNOWN_SYMBOLS]
     if not symbols:
         symbols = list_symbols()[:10]

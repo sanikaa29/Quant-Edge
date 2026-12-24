@@ -42,7 +42,7 @@ STOCKS = {
     "TITAN":       {"company": "Titan Company",                "sector": "Consumer",    "base": 3450},
     "HCLTECH":     {"company": "HCL Technologies",             "sector": "Technology",  "base": 1620},
     "NTPC":        {"company": "NTPC",                         "sector": "Utilities",   "base": 390},
-    "TATAMOTORS":  {"company": "Tata Motors",                  "sector": "Auto",        "base": 980},
+    "TMPV":        {"company": "Tata Motors Passenger Vehicles", "sector": "Auto",      "base": 400},   # was TATAMOTORS until Oct 2025
     "ULTRACEMCO":  {"company": "UltraTech Cement",             "sector": "Materials",   "base": 10800},
     "NESTLEIND":   {"company": "Nestle India",                 "sector": "Consumer",    "base": 2480},
     "POWERGRID":   {"company": "Power Grid Corporation",       "sector": "Utilities",   "base": 340},
@@ -91,8 +91,16 @@ _yahoo_failed_until: dict[str, float] = {}  # Retry each ticker independently.
 MARKET_INDEX = "^NSEI"   # NIFTY 50
 
 
+# Old NSE symbols that still resolve to their new listing (e.g. holdings saved before a rename).
+RENAMED_SYMBOLS = {"TATAMOTORS": "TMPV"}
+
+
 def _clean_symbol(symbol: str) -> str:
-    return symbol.replace(".NS", "").upper()
+    sym = symbol.replace(".NS", "").upper()
+    return RENAMED_SYMBOLS.get(sym, sym)
+
+
+canonical_symbol = _clean_symbol
 
 
 def _yahoo_ticker(symbol: str) -> str:
